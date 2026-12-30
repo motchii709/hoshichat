@@ -7,7 +7,7 @@ import java.util.Objects;
 
 /**
  * Stateless Pure Java 17 forward pass implementing {@code ZenzHCForCausalLM}
- * from {@code modeling_zenz_hc.py}.
+ * from {@code modeling_zenz_hc.py} over {@link ZenzWeights} INT8 quantized matrices.
  *
  * <p>Supports both incremental KV-cached decoding ({@link #prefill} / {@link #forwardToken})
  * and uncached full-sequence evaluation ({@link #forwardFullNoCache} / {@link #forwardFullNoCacheAllPositions})
@@ -21,6 +21,7 @@ public final class ZenzForward {
     private final ZenzConfig config;
     private final ZenzEngramHash engramHash;
     private final TensorOps ops;
+    private final int threads;
     private final float attnScale;
     private final float engramScale;
 
@@ -93,14 +94,26 @@ public final class ZenzForward {
     }
 
     public ZenzForward(ZenzWeights weights, ZenzEngramHash engramHash) {
-        this(weights, engramHash, TensorOpsProvider.get());
+        this(weights, engramHash, TensorOpsProvider.get(), 0);
+    }
+
+    public ZenzForward(ZenzWeights weights, ZenzEngramHash engramHash, int threads) {
+        this(weights, engramHash, TensorOpsProvider.get(), threads);
     }
 
     public ZenzForward(ZenzWeights weights, ZenzEngramHash engramHash, TensorOps ops) {
+        this(weights, engramHash, ops, 0);
+    }
+
+    public ZenzForward(ZenzWeights weights, ZenzEngramHash engramHash, TensorOps ops, int threads) {
         this.weights = Objects.requireNonNull(weights, "weights");
         this.config = weights.config();
         this.engramHash = Objects.requireNonNull(engramHash, "engramHash");
         this.ops = Objects.requireNonNull(ops, "ops");
+        if (threads < 0) {
+            throw new IllegalArgumentException("threads must be >= 0, got: " + threads);
+        }
+        this.threads = threads;
         this.attnScale = 1.0f / (float) Math.sqrt(config.headDim());
         this.engramScale = 1.0f / (float) Math.sqrt(weights.engramGateDim());
     }
@@ -151,11 +164,10 @@ public final class ZenzForward {
         int numStreams = config.numStreams();
         int pos = cache.appendToken(tokenId);
 
-        // Initialize all residual streams with embed_tokens[tokenId].
-        float[] embed = weights.embedTokens();
-        int embedOff = tokenId * hiddenSize;
-        for (int s = 0; s < numStreams; s++) {
-            System.arraycopy(embed, embedOff, scratch.residual, s * hiddenSize, hiddenSize);
+        // Initialize stream 0 from Q8 embedding table and replicate to streams 1..S-1.
+        weights.embedTokens().dequantizeRow(tokenId, scratch.residual, 0);
+        for (int s = 1; s < numStreams; s++) {
+            System.arraycopy(scratch.residual, 0, scratch.residual, s * hiddenSize, hiddenSize);
         }
 
         for (int layerIdx = 0; layerIdx < config.numHiddenLayers(); layerIdx++) {
@@ -172,16 +184,16 @@ public final class ZenzForward {
 
             // 3. input_layernorm -> Q/K/V -> RoPE -> causal GQA -> o_proj.
             ops.rmsNorm(scratch.hidden, layer.inputLayernorm, RMS_NORM_EPS, scratch.normed);
-            ops.matvec(layer.qProj, hiddenSize, hiddenSize, scratch.normed, scratch.q);
-            ops.matvec(layer.kProj, config.kvHiddenSize(), hiddenSize, scratch.normed, scratch.k);
-            ops.matvec(layer.vProj, config.kvHiddenSize(), hiddenSize, scratch.normed, scratch.v);
+            ops.matvecQ8(layer.qProj, scratch.normed, scratch.q);
+            ops.matvecQ8(layer.kProj, scratch.normed, scratch.k);
+            ops.matvecQ8(layer.vProj, scratch.normed, scratch.v);
 
             applyRope(scratch.q, config.numAttentionHeads(), pos);
             applyRope(scratch.k, config.numKeyValueHeads(), pos);
             cache.storeKv(layerIdx, pos, scratch.k, scratch.v);
 
             computeCausalGqa(layerIdx, pos, cache, scratch);
-            ops.matvec(layer.oProj, hiddenSize, hiddenSize, scratch.attended, scratch.branchOut);
+            ops.matvecQ8(layer.oProj, scratch.attended, scratch.branchOut);
             streamRouterWrite(scratch.residual, scratch.writeGains, scratch.branchOut, numStreams, hiddenSize);
 
             // 4. Pre-FFN StreamRouter read/write gates.
@@ -234,15 +246,14 @@ public final class ZenzForward {
 
         Scratch scratch = createScratch();
         float[][] residuals = new float[seqLen][routerIn];
-        float[] embed = weights.embedTokens();
         for (int t = 0; t < seqLen; t++) {
             int tokenId = tokenIds[t];
             if (tokenId < 0 || tokenId >= config.vocabSize()) {
                 throw new IllegalArgumentException("tokenId out of range [0, " + config.vocabSize() + "): " + tokenId);
             }
-            int embedOff = tokenId * hiddenSize;
-            for (int s = 0; s < numStreams; s++) {
-                System.arraycopy(embed, embedOff, residuals[t], s * hiddenSize, hiddenSize);
+            weights.embedTokens().dequantizeRow(tokenId, residuals[t], 0);
+            for (int s = 1; s < numStreams; s++) {
+                System.arraycopy(residuals[t], 0, residuals[t], s * hiddenSize, hiddenSize);
             }
         }
 
@@ -266,9 +277,9 @@ public final class ZenzForward {
                 }
 
                 ops.rmsNorm(scratch.hidden, layer.inputLayernorm, RMS_NORM_EPS, scratch.normed);
-                ops.matvec(layer.qProj, hiddenSize, hiddenSize, scratch.normed, qAll[t]);
-                ops.matvec(layer.kProj, kvHidden, hiddenSize, scratch.normed, kAll[t]);
-                ops.matvec(layer.vProj, kvHidden, hiddenSize, scratch.normed, vAll[t]);
+                ops.matvecQ8(layer.qProj, scratch.normed, qAll[t]);
+                ops.matvecQ8(layer.kProj, scratch.normed, kAll[t]);
+                ops.matvecQ8(layer.vProj, scratch.normed, vAll[t]);
                 applyRope(qAll[t], config.numAttentionHeads(), t);
                 applyRope(kAll[t], config.numKeyValueHeads(), t);
             }
@@ -293,7 +304,7 @@ public final class ZenzForward {
                         scratch.attended[qOff + d] = (float) sum;
                     }
                 }
-                ops.matvec(layer.oProj, hiddenSize, hiddenSize, scratch.attended, scratch.branchOut);
+                ops.matvecQ8(layer.oProj, scratch.attended, scratch.branchOut);
                 streamRouterWrite(residuals[t], attnWrites[t], scratch.branchOut, numStreams, hiddenSize);
             }
 
@@ -366,7 +377,7 @@ public final class ZenzForward {
         int gateDim = weights.engramGateDim();
 
         weights.lookupEngramMemory(slot2, slot3, slot4, scratch.engramMemory);
-        ops.matvec(weights.engramValue(), hiddenSize, memDim, scratch.engramMemory, scratch.engramValue);
+        ops.matvecQ8(weights.engramValue(), scratch.engramMemory, scratch.engramValue);
 
         ops.matvec(weights.engramQuery(), gateDim, hiddenSize, scratch.hidden, scratch.engramQRaw);
         ops.rmsNorm(scratch.engramQRaw, null, RMS_NORM_EPS, scratch.engramQ);
@@ -434,15 +445,14 @@ public final class ZenzForward {
     }
 
     private void runSwiGlu(ZenzWeights.DenseMlpWeights mlp, float[] input, float[] out, Scratch scratch) {
-        int hiddenSize = config.hiddenSize();
         int interSize = config.intermediateSize();
 
-        ops.matvec(mlp.gateProj, interSize, hiddenSize, input, scratch.mlpGate);
-        ops.matvec(mlp.upProj, interSize, hiddenSize, input, scratch.mlpUp);
+        ops.matvecQ8(mlp.gateProj, input, scratch.mlpGate);
+        ops.matvecQ8(mlp.upProj, input, scratch.mlpUp);
         for (int i = 0; i < interSize; i++) {
             scratch.mlpInner[i] = silu(scratch.mlpGate[i]) * scratch.mlpUp[i];
         }
-        ops.matvec(mlp.downProj, hiddenSize, interSize, scratch.mlpInner, out);
+        ops.matvecQ8(mlp.downProj, scratch.mlpInner, out);
     }
 
     private void runTop1Moe(ZenzWeights.MoeLayerWeights moe, Scratch scratch) {
@@ -473,11 +483,15 @@ public final class ZenzForward {
             scratch.finalMean[d] = (float) (sum * invStreams);
         }
         ops.rmsNorm(scratch.finalMean, weights.finalNorm(), RMS_NORM_EPS, scratch.finalNormed);
-        ops.matvec(weights.embedTokens(), config.vocabSize(), hiddenSize, scratch.finalNormed, logitsOut);
+        ops.matvecQ8Parallel(weights.embedTokens(), scratch.finalNormed, logitsOut, threads);
     }
 
     public ZenzWeights weights() {
         return weights;
+    }
+
+    public int threads() {
+        return threads;
     }
 
     static int argmax(float[] values, int len) {

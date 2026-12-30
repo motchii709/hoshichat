@@ -1,17 +1,18 @@
 package io.github.motchii709.hoshichat.engine.zenz;
 
-import io.github.motchii709.hoshichat.engine.safetensors.HalfFloat;
+import io.github.motchii709.hoshichat.engine.safetensors.Q8Matrix;
 import io.github.motchii709.hoshichat.engine.safetensors.SafeTensorsFile;
-import io.github.motchii709.hoshichat.engine.safetensors.TensorView;
 
 import java.util.Objects;
 
 /**
- * In-memory weights and precomputed RoPE tables for {@code zenz_hc4} inference.
+ * In-memory quantized weights and precomputed RoPE tables for {@code zenz_hc4} inference.
  *
- * <p>Active projections, routers, embeddings, and RMSNorm weights are decoded to {@code float[]},
- * while the large Engram hash tables ({@code table2}, {@code table3}, {@code table4}) stay packed
- * as raw BF16 {@code short[]} values and are converted on O(1) row lookup.
+ * <p>Large 2D BF16 matrices (embedding/LM head, Engram tables/value, attention and FFN/MoE
+ * projections) are streamed directly from {@link SafeTensorsFile} into per-row INT8
+ * {@link Q8Matrix} instances without allocating giant intermediate {@code float[]} arrays.
+ * Small precision-sensitive tensors (StreamRouters, MoE router, Engram Q/K, RMSNorms, biases,
+ * and RoPE tables) remain in {@code float[]}.
  */
 public final class ZenzWeights {
     public static final float ROPE_THETA = 10_000.0f;
@@ -27,11 +28,11 @@ public final class ZenzWeights {
     }
 
     public static final class DenseMlpWeights {
-        public final float[] gateProj; // [intermediateSize, hiddenSize]
-        public final float[] upProj;   // [intermediateSize, hiddenSize]
-        public final float[] downProj; // [hiddenSize, intermediateSize]
+        public Q8Matrix gateProj; // [intermediateSize, hiddenSize]
+        public Q8Matrix upProj;   // [intermediateSize, hiddenSize]
+        public Q8Matrix downProj; // [hiddenSize, intermediateSize]
 
-        public DenseMlpWeights(float[] gateProj, float[] upProj, float[] downProj) {
+        public DenseMlpWeights(Q8Matrix gateProj, Q8Matrix upProj, Q8Matrix downProj) {
             this.gateProj = gateProj;
             this.upProj = upProj;
             this.downProj = downProj;
@@ -53,10 +54,10 @@ public final class ZenzWeights {
         public final StreamRouterWeights ffnRouter;
         public final float[] inputLayernorm;
         public final float[] postAttentionLayernorm;
-        public final float[] qProj; // [hiddenSize, hiddenSize]
-        public final float[] kProj; // [kvHiddenSize, hiddenSize]
-        public final float[] vProj; // [kvHiddenSize, hiddenSize]
-        public final float[] oProj; // [hiddenSize, hiddenSize]
+        public final Q8Matrix qProj; // [hiddenSize, hiddenSize]
+        public final Q8Matrix kProj; // [kvHiddenSize, hiddenSize]
+        public final Q8Matrix vProj; // [kvHiddenSize, hiddenSize]
+        public final Q8Matrix oProj; // [hiddenSize, hiddenSize]
         public final DenseMlpWeights denseMlp;
         public final MoeLayerWeights moeMlp;
 
@@ -65,10 +66,10 @@ public final class ZenzWeights {
                 StreamRouterWeights ffnRouter,
                 float[] inputLayernorm,
                 float[] postAttentionLayernorm,
-                float[] qProj,
-                float[] kProj,
-                float[] vProj,
-                float[] oProj,
+                Q8Matrix qProj,
+                Q8Matrix kProj,
+                Q8Matrix vProj,
+                Q8Matrix oProj,
                 DenseMlpWeights denseMlp,
                 MoeLayerWeights moeMlp
         ) {
@@ -90,16 +91,15 @@ public final class ZenzWeights {
     }
 
     private final ZenzConfig config;
-    private final float[] embedTokens;
-    private final short[] engramTable2;
-    private final short[] engramTable3;
-    private final short[] engramTable4;
+    private Q8Matrix embedTokens;
+    private final Q8Matrix engramTable2;
+    private final Q8Matrix engramTable3;
+    private final Q8Matrix engramTable4;
     private final int engramDim2;
     private final int engramDim3;
-    private final int engramDim4;
     private final int engramMemDim;
     private final int engramGateDim;
-    private final float[] engramValue;
+    private Q8Matrix engramValue;
     private final float[] engramQuery;
     private final float[] engramKey;
     private final LayerWeights[] layers;
@@ -109,15 +109,15 @@ public final class ZenzWeights {
 
     private ZenzWeights(
             ZenzConfig config,
-            float[] embedTokens,
-            short[] engramTable2,
-            short[] engramTable3,
-            short[] engramTable4,
+            Q8Matrix embedTokens,
+            Q8Matrix engramTable2,
+            Q8Matrix engramTable3,
+            Q8Matrix engramTable4,
             int engramDim2,
             int engramDim3,
             int engramDim4,
             int engramGateDim,
-            float[] engramValue,
+            Q8Matrix engramValue,
             float[] engramQuery,
             float[] engramKey,
             LayerWeights[] layers,
@@ -132,7 +132,6 @@ public final class ZenzWeights {
         this.engramTable4 = engramTable4;
         this.engramDim2 = engramDim2;
         this.engramDim3 = engramDim3;
-        this.engramDim4 = engramDim4;
         this.engramMemDim = engramDim2 + engramDim3 + engramDim4;
         this.engramGateDim = engramGateDim;
         this.engramValue = engramValue;
@@ -153,15 +152,20 @@ public final class ZenzWeights {
         Objects.requireNonNull(st, "st");
         Objects.requireNonNull(config, "config");
 
+        int vocab = config.vocabSize();
+        int hidden = config.hiddenSize();
+        int inter = config.intermediateSize();
+        int kvHidden = config.kvHiddenSize();
         int headDim = config.headDim();
         int halfHeadDim = headDim / 2;
+        int engramMemDim = headDim + halfHeadDim + halfHeadDim;
 
-        float[] embedTokens = loadFloats(st, "embed_tokens.weight");
+        Q8Matrix embedTokens = loadQ8(st, "embed_tokens.weight", vocab, hidden);
 
-        short[] table2 = loadBf16Shorts(st, "engram.table2");
-        short[] table3 = loadBf16Shorts(st, "engram.table3");
-        short[] table4 = loadBf16Shorts(st, "engram.table4");
-        float[] engramValue = loadFloats(st, "engram.value");
+        Q8Matrix table2 = loadQ8(st, "engram.table2", config.engramTableRows(0), headDim);
+        Q8Matrix table3 = loadQ8(st, "engram.table3", config.engramTableRows(1), halfHeadDim);
+        Q8Matrix table4 = loadQ8(st, "engram.table4", config.engramTableRows(2), halfHeadDim);
+        Q8Matrix engramValue = loadQ8(st, "engram.value", hidden, engramMemDim);
         float[] engramQuery = loadFloats(st, "engram.query");
         float[] engramKey = loadFloats(st, "engram.key");
 
@@ -178,10 +182,10 @@ public final class ZenzWeights {
             );
             float[] inputNorm = loadFloats(st, prefix + "input_layernorm.weight");
             float[] postAttnNorm = loadFloats(st, prefix + "post_attention_layernorm.weight");
-            float[] qProj = loadFloats(st, prefix + "self_attn.q_proj.weight");
-            float[] kProj = loadFloats(st, prefix + "self_attn.k_proj.weight");
-            float[] vProj = loadFloats(st, prefix + "self_attn.v_proj.weight");
-            float[] oProj = loadFloats(st, prefix + "self_attn.o_proj.weight");
+            Q8Matrix qProj = loadQ8(st, prefix + "self_attn.q_proj.weight", hidden, hidden);
+            Q8Matrix kProj = loadQ8(st, prefix + "self_attn.k_proj.weight", kvHidden, hidden);
+            Q8Matrix vProj = loadQ8(st, prefix + "self_attn.v_proj.weight", kvHidden, hidden);
+            Q8Matrix oProj = loadQ8(st, prefix + "self_attn.o_proj.weight", hidden, hidden);
 
             DenseMlpWeights denseMlp = null;
             MoeLayerWeights moeMlp = null;
@@ -191,17 +195,17 @@ public final class ZenzWeights {
                 for (int e = 0; e < config.numLocalExperts(); e++) {
                     String expertPrefix = prefix + "mlp.experts." + e + ".";
                     experts[e] = new DenseMlpWeights(
-                            loadFloats(st, expertPrefix + "gate_proj.weight"),
-                            loadFloats(st, expertPrefix + "up_proj.weight"),
-                            loadFloats(st, expertPrefix + "down_proj.weight")
+                            loadQ8(st, expertPrefix + "gate_proj.weight", inter, hidden),
+                            loadQ8(st, expertPrefix + "up_proj.weight", inter, hidden),
+                            loadQ8(st, expertPrefix + "down_proj.weight", hidden, inter)
                     );
                 }
                 moeMlp = new MoeLayerWeights(routerWeight, experts);
             } else {
                 denseMlp = new DenseMlpWeights(
-                        loadFloats(st, prefix + "mlp.gate_proj.weight"),
-                        loadFloats(st, prefix + "mlp.up_proj.weight"),
-                        loadFloats(st, prefix + "mlp.down_proj.weight")
+                        loadQ8(st, prefix + "mlp.gate_proj.weight", inter, hidden),
+                        loadQ8(st, prefix + "mlp.up_proj.weight", inter, hidden),
+                        loadQ8(st, prefix + "mlp.down_proj.weight", hidden, inter)
                 );
             }
 
@@ -247,31 +251,81 @@ public final class ZenzWeights {
     }
 
     /**
-     * Looks up the 3 Engram rows and concatenates them into {@code outMemory[0..engramMemDim)}.
+     * Looks up and dequantizes the 3 Engram rows into {@code outMemory[0..engramMemDim)}.
      */
     public void lookupEngramMemory(int slot2, int slot3, int slot4, float[] outMemory) {
-        int off2 = slot2 * engramDim2;
-        for (int i = 0; i < engramDim2; i++) {
-            outMemory[i] = HalfFloat.bf16ToFloat(engramTable2[off2 + i]);
+        engramTable2.dequantizeRow(slot2, outMemory, 0);
+        engramTable3.dequantizeRow(slot3, outMemory, engramDim2);
+        engramTable4.dequantizeRow(slot4, outMemory, engramDim2 + engramDim3);
+    }
+
+    /**
+     * Returns the estimated in-memory size of all quantized matrices, float arrays, and RoPE tables.
+     */
+    public long estimatedWeightMemoryBytes() {
+        long bytes = 0L;
+        bytes += embedTokens.memoryBytes();
+        bytes += engramTable2.memoryBytes();
+        bytes += engramTable3.memoryBytes();
+        bytes += engramTable4.memoryBytes();
+        bytes += engramValue.memoryBytes();
+        bytes += (long) engramQuery.length * Float.BYTES;
+        bytes += (long) engramKey.length * Float.BYTES;
+
+        for (LayerWeights layer : layers) {
+            bytes += (long) layer.attnRouter.weight.length * Float.BYTES;
+            bytes += (long) layer.attnRouter.bias.length * Float.BYTES;
+            bytes += (long) layer.ffnRouter.weight.length * Float.BYTES;
+            bytes += (long) layer.ffnRouter.bias.length * Float.BYTES;
+            bytes += (long) layer.inputLayernorm.length * Float.BYTES;
+            bytes += (long) layer.postAttentionLayernorm.length * Float.BYTES;
+            bytes += layer.qProj.memoryBytes();
+            bytes += layer.kProj.memoryBytes();
+            bytes += layer.vProj.memoryBytes();
+            bytes += layer.oProj.memoryBytes();
+
+            if (layer.isMoe()) {
+                bytes += (long) layer.moeMlp.routerWeight.length * Float.BYTES;
+                for (DenseMlpWeights expert : layer.moeMlp.experts) {
+                    bytes += expert.gateProj.memoryBytes();
+                    bytes += expert.upProj.memoryBytes();
+                    bytes += expert.downProj.memoryBytes();
+                }
+            } else {
+                bytes += layer.denseMlp.gateProj.memoryBytes();
+                bytes += layer.denseMlp.upProj.memoryBytes();
+                bytes += layer.denseMlp.downProj.memoryBytes();
+            }
         }
-        int off3 = slot3 * engramDim3;
-        int dst3 = engramDim2;
-        for (int i = 0; i < engramDim3; i++) {
-            outMemory[dst3 + i] = HalfFloat.bf16ToFloat(engramTable3[off3 + i]);
-        }
-        int off4 = slot4 * engramDim4;
-        int dst4 = engramDim2 + engramDim3;
-        for (int i = 0; i < engramDim4; i++) {
-            outMemory[dst4 + i] = HalfFloat.bf16ToFloat(engramTable4[off4 + i]);
-        }
+
+        bytes += (long) finalNorm.length * Float.BYTES;
+        bytes += (long) ropeCos.length * Float.BYTES;
+        bytes += (long) ropeSin.length * Float.BYTES;
+        return bytes;
     }
 
     public ZenzConfig config() {
         return config;
     }
 
-    public float[] embedTokens() {
+    public Q8Matrix embedTokens() {
         return embedTokens;
+    }
+
+    void setEmbedTokens(Q8Matrix embedTokens) {
+        this.embedTokens = Objects.requireNonNull(embedTokens, "embedTokens");
+    }
+
+    public Q8Matrix engramTable2() {
+        return engramTable2;
+    }
+
+    public Q8Matrix engramTable3() {
+        return engramTable3;
+    }
+
+    public Q8Matrix engramTable4() {
+        return engramTable4;
     }
 
     public int engramMemDim() {
@@ -282,8 +336,12 @@ public final class ZenzWeights {
         return engramGateDim;
     }
 
-    public float[] engramValue() {
+    public Q8Matrix engramValue() {
         return engramValue;
+    }
+
+    void setEngramValue(Q8Matrix engramValue) {
+        this.engramValue = Objects.requireNonNull(engramValue, "engramValue");
     }
 
     public float[] engramQuery() {
@@ -310,22 +368,12 @@ public final class ZenzWeights {
         return ropeSin;
     }
 
-    private static float[] loadFloats(SafeTensorsFile st, String name) {
-        TensorView view = st.tensor(name);
-        return view.copyToFloatArray();
+    private static Q8Matrix loadQ8(SafeTensorsFile st, String name, int rows, int cols) {
+        return Q8Matrix.quantizeFromTensor(st.tensor(name), rows, cols);
     }
 
-    private static short[] loadBf16Shorts(SafeTensorsFile st, String name) {
-        TensorView view = st.tensor(name);
-        byte[] raw = view.copyToByteArray();
-        int count = raw.length / 2;
-        short[] shorts = new short[count];
-        for (int i = 0; i < count; i++) {
-            int lo = raw[i * 2] & 0xFF;
-            int hi = raw[i * 2 + 1] & 0xFF;
-            shorts[i] = (short) ((hi << 8) | lo);
-        }
-        return shorts;
+    private static float[] loadFloats(SafeTensorsFile st, String name) {
+        return st.tensor(name).copyToFloatArray();
     }
 
     private static void precomputeRope(int maxPos, int headDim, float[] cosOut, float[] sinOut) {
