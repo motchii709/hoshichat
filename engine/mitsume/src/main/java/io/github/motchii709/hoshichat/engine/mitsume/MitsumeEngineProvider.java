@@ -34,8 +34,9 @@ public final class MitsumeEngineProvider implements EngineProvider {
         Objects.requireNonNull(spec, "spec");
         Objects.requireNonNull(modelRootDir, "modelRootDir");
         MitsumeModelBundle bundle = MitsumeModelBundle.open(spec, modelRootDir);
+        int threads = options != null ? options.threads() : 0;
         try {
-            return MitsumeConversionEngine.open(bundle);
+            return MitsumeConversionEngine.open(bundle, threads);
         } catch (IOException | RuntimeException e) {
             try {
                 bundle.close();

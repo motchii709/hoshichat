@@ -7,10 +7,12 @@ import io.github.motchii709.hoshichat.engine.api.ConversionResult;
 import io.github.motchii709.hoshichat.engine.api.EngineManager;
 import io.github.motchii709.hoshichat.engine.api.EngineOptions;
 import io.github.motchii709.hoshichat.engine.api.EngineProvider;
+import io.github.motchii709.hoshichat.engine.api.EnglishWordOracle;
 import io.github.motchii709.hoshichat.engine.api.GoogleConversionEngine;
 import io.github.motchii709.hoshichat.engine.api.ModelDownloader;
 import io.github.motchii709.hoshichat.engine.api.ModelRegistry;
 import io.github.motchii709.hoshichat.engine.api.ModelSpec;
+import io.github.motchii709.hoshichat.engine.api.RomajiEnglishSegmenter;
 import io.github.motchii709.hoshichat.engine.api.RomajiOnlyConversionEngine;
 import io.github.motchii709.hoshichat.engine.mitsume.MitsumeEngineProvider;
 import io.github.motchii709.hoshichat.engine.zenz.ZenzEngineProvider;
@@ -30,7 +32,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -141,6 +145,15 @@ public final class HoshiChatEngineService {
             Map<String, String> userDict,
             Map<String, String> serverDict
     ) {
+        return convertHiragana(hiragana, "", userDict, serverDict);
+    }
+
+    public String convertHiragana(
+            String hiragana,
+            String leftContext,
+            Map<String, String> userDict,
+            Map<String, String> serverDict
+    ) {
         if (hiragana == null || hiragana.isEmpty()) {
             return "";
         }
@@ -150,7 +163,7 @@ public final class HoshiChatEngineService {
 
         ConversionRequest request = new ConversionRequest(
                 hiragana,
-                "",
+                leftContext == null ? "" : leftContext,
                 userDict,
                 serverDict,
                 timeoutMs,
@@ -173,28 +186,90 @@ public final class HoshiChatEngineService {
         }
     }
 
-    public void benchAsync(String romaji, String hiragana, Consumer<String> feedback) {
+    public EnglishWordOracle resolveEnglishOracle() {
+        EngineManager activeManager = manager;
+        ConversionEngine active = activeManager != null ? activeManager.activeEngine() : null;
+        EnglishWordOracle engineOracle = active != null ? active.englishWordOracle().orElse(null) : null;
+        return EnglishWordOracle.composite(engineOracle, EnglishWordOracle.defaultMinecraftOracle());
+    }
+
+    public String convertRomajiSegmented(
+            String rawInput,
+            Map<String, String> userDict,
+            Map<String, String> serverDict,
+            Function<String, String> romajiToHiragana,
+            BiFunction<String, String, String> hiraganaConverter
+    ) {
+        if (rawInput == null || rawInput.isEmpty()) {
+            return "";
+        }
+        ensureStarted();
+        EnglishWordOracle oracle = resolveEnglishOracle();
+        return RomajiEnglishSegmenter.convertSegmented(
+                rawInput,
+                "",
+                userDict,
+                serverDict,
+                oracle,
+                romajiToHiragana,
+                hiraganaConverter
+        );
+    }
+
+    public void benchAsync(String romaji, Function<String, String> romajiToHiragana, Consumer<String> feedback) {
         EngineManager activeManager = ensureStarted();
         EngineSettings settings = currentSettings();
         CompletableFuture.runAsync(() -> {
             try {
-                ConversionRequest request = new ConversionRequest(
-                        hiragana,
+                EnglishWordOracle oracle = resolveEnglishOracle();
+                List<RomajiEnglishSegmenter.Segment> segments = RomajiEnglishSegmenter.segment(
+                        romaji, Map.of(), Map.of(), oracle, romajiToHiragana);
+                StringBuilder segDesc = new StringBuilder();
+                for (int i = 0; i < segments.size(); i++) {
+                    if (i > 0) segDesc.append(" + ");
+                    RomajiEnglishSegmenter.Segment seg = segments.get(i);
+                    if (seg.isEnglish()) {
+                        segDesc.append("§b").append(seg.text()).append("§7");
+                    } else {
+                        segDesc.append("§f").append(romajiToHiragana.apply(seg.text())).append("§7");
+                    }
+                }
+
+                AtomicReference<ConversionResult> lastResult = new AtomicReference<>();
+                long startNanos = System.nanoTime();
+                String output = RomajiEnglishSegmenter.convertSegmented(
+                        romaji,
                         "",
                         Map.of(),
                         Map.of(),
-                        settings.timeoutMs(),
-                        3
+                        oracle,
+                        romajiToHiragana,
+                        (hira, ctx) -> {
+                            ConversionRequest request = new ConversionRequest(
+                                    hira,
+                                    ctx,
+                                    Map.of(),
+                                    Map.of(),
+                                    settings.timeoutMs(),
+                                    3
+                            );
+                            ConversionResult result = activeManager.convert(request);
+                            lastResult.set(result);
+                            return result.topText().orElse(hira);
+                        }
                 );
-                ConversionResult result = activeManager.convert(request);
-                String text = result.topText().orElse(hiragana);
-                String fallbackLabel = result.fallbackUsed() ? "§eON§7" : "§aOFF§7";
-                String noteSuffix = result.note().isBlank() ? "" : " (" + result.note() + ")";
+                long totalMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+
+                ConversionResult last = lastResult.get();
+                String engineId = last != null ? last.engineId() : "segmenter";
+                String modelId = last != null ? last.modelId() : "inline";
+                String fallbackLabel = (last != null && last.fallbackUsed()) ? "§eON§7" : "§aOFF§7";
+                String noteSuffix = (last != null && !last.note().isBlank()) ? " (" + last.note() + ")" : "";
                 String msg = "ベンチマーク結果:\n"
-                        + "§7  入力: §f" + romaji + " §7→ §f" + hiragana + "\n"
-                        + "§7  出力: §f" + text + "\n"
-                        + "§7  エンジン: §f" + result.engineId() + " (" + result.modelId() + ")"
-                        + " §7/ §f" + result.latencyMs() + "ms"
+                        + "§7  入力: §f" + romaji + " §7→ " + segDesc + "\n"
+                        + "§7  出力: §f" + output + "\n"
+                        + "§7  エンジン: §f" + engineId + " (" + modelId + ")"
+                        + " §7/ §f" + totalMs + "ms"
                         + " §7/ fallback=" + fallbackLabel + noteSuffix;
                 feedback.accept(msg);
             } catch (RuntimeException e) {

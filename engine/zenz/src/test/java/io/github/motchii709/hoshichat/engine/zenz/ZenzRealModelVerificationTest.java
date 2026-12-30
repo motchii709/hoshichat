@@ -2,14 +2,18 @@ package io.github.motchii709.hoshichat.engine.zenz;
 
 import io.github.motchii709.hoshichat.engine.api.ConversionRequest;
 import io.github.motchii709.hoshichat.engine.api.ConversionResult;
+import io.github.motchii709.hoshichat.engine.api.EnglishWordOracle;
+import io.github.motchii709.hoshichat.engine.api.RomajiEnglishSegmenter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -100,7 +104,113 @@ class ZenzRealModelVerificationTest {
                 assertCaseMatches(tc, warm);
             }
             System.out.printf("[zenz-real] Average warm latency: %.1f ms%n", (double) warmSum / CASES.size());
+
+            // English-mixed romaji segmentation verification.
+            verifyMixedRomaji(engine, "minecrafthatanosii", List.of("Minecraft", "楽しい"));
+            verifyMixedRomaji(engine, "forgedemodwoireru", List.of("Forge", "Mod"));
         }
+    }
+
+    private static void verifyMixedRomaji(
+            ZenzConversionEngine engine,
+            String rawRomaji,
+            List<String> expectedSubstrings
+    ) {
+        AtomicBoolean anyFallback = new AtomicBoolean(false);
+        long startNanos = System.nanoTime();
+        String output = RomajiEnglishSegmenter.convertSegmented(
+                rawRomaji,
+                "",
+                Map.of(),
+                Map.of(),
+                EnglishWordOracle.defaultMinecraftOracle(),
+                ZenzRealModelVerificationTest::simpleRomajiToHiragana,
+                (hira, ctx) -> {
+                    ConversionResult res = engine.convert(requestOf(hira, ctx));
+                    if (res.fallbackUsed()) {
+                        anyFallback.set(true);
+                    }
+                    return res.topText().orElse(hira);
+                }
+        );
+        long latencyMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+        System.out.printf(
+                "[zenz-real] MIXED '%s' -> '%s' (latency=%d ms, fallback=%s)%n",
+                rawRomaji,
+                output,
+                latencyMs,
+                anyFallback.get()
+        );
+        assertFalse(anyFallback.get(), "Expected real inference for mixed romaji: " + rawRomaji);
+        assertFalse(output.isBlank(), "Expected non-empty output for mixed romaji: " + rawRomaji);
+        for (String expected : expectedSubstrings) {
+            assertTrue(
+                    output.contains(expected),
+                    "Expected '" + output + "' (from '" + rawRomaji + "') to contain '" + expected + "'"
+            );
+        }
+    }
+
+    private static String simpleRomajiToHiragana(String romaji) {
+        Map<String, String> table = buildRomajiTable();
+        StringBuilder out = new StringBuilder(romaji.length());
+        int i = 0;
+        int n = romaji.length();
+        while (i < n) {
+            if (romaji.charAt(i) == 'n' && i + 1 < n && romaji.charAt(i + 1) == 'n') {
+                out.append('ん');
+                i += 2;
+                continue;
+            }
+            if (i + 1 < n && romaji.charAt(i) == romaji.charAt(i + 1)
+                    && romaji.charAt(i) >= 'a' && romaji.charAt(i) <= 'z'
+                    && "aeioun".indexOf(romaji.charAt(i)) < 0) {
+                out.append('っ');
+                i++;
+                continue;
+            }
+            boolean matched = false;
+            for (int len = Math.min(3, n - i); len >= 1; len--) {
+                String hira = table.get(romaji.substring(i, i + len));
+                if (hira != null) {
+                    out.append(hira);
+                    i += len;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                out.append(romaji.charAt(i) == 'n' ? 'ん' : romaji.charAt(i));
+                i++;
+            }
+        }
+        return out.toString();
+    }
+
+    private static Map<String, String> buildRomajiTable() {
+        Map<String, String> m = new LinkedHashMap<>();
+        String[] entries = {
+                "a", "あ", "i", "い", "u", "う", "e", "え", "o", "お",
+                "ka", "か", "ki", "き", "ku", "く", "ke", "け", "ko", "こ",
+                "sa", "さ", "shi", "し", "si", "し", "su", "す", "se", "せ", "so", "そ",
+                "ta", "た", "chi", "ち", "ti", "ち", "tsu", "つ", "tu", "つ", "te", "て", "to", "と",
+                "na", "な", "ni", "に", "nu", "ぬ", "ne", "ね", "no", "の",
+                "ha", "は", "hi", "ひ", "fu", "ふ", "hu", "ふ", "he", "へ", "ho", "ほ",
+                "ma", "ま", "mi", "み", "mu", "む", "me", "め", "mo", "も",
+                "ya", "や", "yu", "ゆ", "yo", "よ",
+                "ra", "ら", "ri", "り", "ru", "る", "re", "れ", "ro", "ろ",
+                "wa", "わ", "wo", "を",
+                "ga", "が", "gi", "ぎ", "gu", "ぐ", "ge", "げ", "go", "ご",
+                "za", "ざ", "ji", "じ", "zi", "じ", "zu", "ず", "ze", "ぜ", "zo", "ぞ",
+                "da", "だ", "di", "ぢ", "du", "づ", "de", "で", "do", "ど",
+                "ba", "ば", "bi", "び", "bu", "ぶ", "be", "べ", "bo", "ぼ",
+                "pa", "ぱ", "pi", "ぴ", "pu", "ぷ", "pe", "ぺ", "po", "ぽ",
+                "-", "ー"
+        };
+        for (int i = 0; i < entries.length; i += 2) {
+            m.put(entries[i], entries[i + 1]);
+        }
+        return m;
     }
 
     private static void assertCaseMatches(TestCase tc, ConversionResult result) {

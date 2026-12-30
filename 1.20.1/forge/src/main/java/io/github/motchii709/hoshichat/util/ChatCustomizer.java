@@ -4,6 +4,7 @@ import io.github.motchii709.hoshichat.config.CommonConfigs;
 import io.github.motchii709.hoshichat.engine.HoshiChatEngineService;
 
 import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -69,26 +70,37 @@ public class ChatCustomizer {
             result = formatOriginal.replace("$0", original) + "\n" +
                     formatConverted.replace("$0", applyDictionary(converted, mergedDictionary, Converter::romajiToHiragana));
         } else {
-            // 日本語変換する場合
+            // 日本語変換する場合（英語混在ローマ字セグメンテーション + 非ASCII辞書保護）
+            LinkedHashMap<String, String> nonAsciiDictionary = filterNonAsciiKeys(mergedDictionary);
             if (CommonConfigs.multiThreading.get()) {
                 return new CustomizedChat(
                         formatOriginal.replace("$0", original),
                         () -> {
-                            String hiragana = applyDictionary(converted, mergedDictionary, Converter::romajiToHiragana);
-                            String japanese = applyDictionary(
-                                    hiragana,
-                                    mergedDictionary,
-                                    h -> HoshiChatEngineService.get().convertHiragana(h, userDictionary, serverDictionary)
+                            String japanese = HoshiChatEngineService.get().convertRomajiSegmented(
+                                    converted,
+                                    userDictionary,
+                                    serverDictionary,
+                                    Converter::romajiToHiragana,
+                                    (h, ctx) -> applyDictionary(
+                                            h,
+                                            nonAsciiDictionary,
+                                            hr -> HoshiChatEngineService.get().convertHiragana(hr, ctx, userDictionary, serverDictionary)
+                                    )
                             );
                             return formatConverted.replace("$0", japanese);
                         }
                 );
             } else {
-                String hiragana = applyDictionary(converted, mergedDictionary, Converter::romajiToHiragana);
-                String japanese = applyDictionary(
-                        hiragana,
-                        mergedDictionary,
-                        h -> HoshiChatEngineService.get().convertHiragana(h, userDictionary, serverDictionary)
+                String japanese = HoshiChatEngineService.get().convertRomajiSegmented(
+                        converted,
+                        userDictionary,
+                        serverDictionary,
+                        Converter::romajiToHiragana,
+                        (h, ctx) -> applyDictionary(
+                                h,
+                                nonAsciiDictionary,
+                                hr -> HoshiChatEngineService.get().convertHiragana(hr, ctx, userDictionary, serverDictionary)
+                        )
                 );
                 result = formatOriginal.replace("$0", original) + "\n" +
                         formatConverted.replace("$0", japanese);
@@ -96,6 +108,29 @@ public class ChatCustomizer {
         }
 
         return new CustomizedChat(result);
+    }
+
+    private static LinkedHashMap<String, String> filterNonAsciiKeys(LinkedHashMap<String, String> dict) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : dict.entrySet()) {
+            if (!isAllAsciiLetters(entry.getKey())) {
+                out.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return out;
+    }
+
+    private static boolean isAllAsciiLetters(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static String applyDictionary(String original, LinkedHashMap<String, String> dictionary, Function<String, String> function) {

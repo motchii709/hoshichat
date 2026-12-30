@@ -4,6 +4,7 @@ import io.github.motchii709.hoshichat.engine.api.ConversionCandidate;
 import io.github.motchii709.hoshichat.engine.api.ConversionEngine;
 import io.github.motchii709.hoshichat.engine.api.ConversionRequest;
 import io.github.motchii709.hoshichat.engine.api.ConversionResult;
+import io.github.motchii709.hoshichat.engine.api.EnglishWordOracle;
 import io.github.motchii709.hoshichat.engine.mitsume.decode.ThreeTierConfig;
 import io.github.motchii709.hoshichat.engine.mitsume.decode.ThreeTierFusionDecoder;
 import io.github.motchii709.hoshichat.engine.mitsume.lattice.LatticeBuilder;
@@ -12,11 +13,13 @@ import io.github.motchii709.hoshichat.engine.mitsume.model.PrunedDag;
 import io.github.motchii709.hoshichat.engine.mitsume.model.PrunerScores;
 import io.github.motchii709.hoshichat.engine.mitsume.pruner.DagPruner;
 import io.github.motchii709.hoshichat.engine.mitsume.pruner.MitsumePruner;
+import io.github.motchii709.hoshichat.engine.safetensors.SafeTensorsFile;
 import io.github.motchii709.hoshichat.engine.safetensors.TensorOpsProvider;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -41,20 +44,42 @@ public final class MitsumeConversionEngine implements ConversionEngine {
     private final CharLmRunner charLm;
     private final ThreeTierFusionDecoder decoder;
     private final MitsumeConfig.PruneConfig pruneConfig;
+    private final EnglishWordOracle englishOracle;
     private final Object inferLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     public static MitsumeConversionEngine open(MitsumeModelBundle bundle) throws IOException {
-        Objects.requireNonNull(bundle, "bundle");
-        return open(bundle, new MdictOverlay(bundle.lexicon()));
+        return open(bundle, new MdictOverlay(Objects.requireNonNull(bundle, "bundle").lexicon()), 0);
+    }
+
+    public static MitsumeConversionEngine open(MitsumeModelBundle bundle, int threads) throws IOException {
+        return open(bundle, new MdictOverlay(Objects.requireNonNull(bundle, "bundle").lexicon()), threads);
     }
 
     public static MitsumeConversionEngine open(MitsumeModelBundle bundle, MdictOverlay overlay) throws IOException {
+        return open(bundle, overlay, 0);
+    }
+
+    public static MitsumeConversionEngine open(
+            MitsumeModelBundle bundle,
+            MdictOverlay overlay,
+            int threads) throws IOException {
         Objects.requireNonNull(bundle, "bundle");
         Objects.requireNonNull(overlay, "overlay");
+        SafeTensorsFile st = bundle.safeTensors();
+        if (st == null) {
+            throw new IOException("SafeTensorsFile was already released for model: " + bundle.modelId());
+        }
+        final MitsumePruner pruner;
+        final CharLmRunner charLm;
+        try {
+            pruner = MitsumePruner.load(st, bundle.config(), TensorOpsProvider.get(), threads);
+            charLm = CharLmRunner.load(st, bundle.config(), bundle.vocab(), threads);
+        } finally {
+            // Weights are now resident in compact Q8Matrix arrays; release the mmap handle immediately.
+            bundle.releaseSafeTensors();
+        }
         LatticeBuilder latticeBuilder = new LatticeBuilder(bundle.lexicon(), overlay, bundle.english());
-        MitsumePruner pruner = MitsumePruner.load(bundle.safeTensors(), bundle.config(), TensorOpsProvider.get());
-        CharLmRunner charLm = CharLmRunner.load(bundle.safeTensors(), bundle.config(), bundle.vocab());
         ThreeTierConfig fusionConfig = ThreeTierConfig.fromConfig(bundle.config());
         ThreeTierFusionDecoder decoder = new ThreeTierFusionDecoder(charLm, bundle.vocab(), fusionConfig);
         MitsumeConfig.PruneConfig pruneConfig = bundle.config().defaultPruneConfig();
@@ -76,6 +101,8 @@ public final class MitsumeConversionEngine implements ConversionEngine {
         this.charLm = charLm;
         this.decoder = Objects.requireNonNull(decoder, "decoder");
         this.pruneConfig = pruneConfig != null ? pruneConfig : MitsumeConfig.PruneConfig.defaults();
+        EnglishDatReader english = bundle.english();
+        this.englishOracle = english != null ? new EnglishDatOracle(english) : null;
     }
 
     @Override
@@ -222,6 +249,49 @@ public final class MitsumeConversionEngine implements ConversionEngine {
 
     public boolean hasReverseCharLm() {
         return charLm != null && charLm.hasReverse();
+    }
+
+    public long estimatedWeightMemoryBytes() {
+        return pruner.estimatedWeightMemoryBytes()
+                + (charLm != null ? charLm.estimatedWeightMemoryBytes() : 0L);
+    }
+
+    @Override
+    public Optional<EnglishWordOracle> englishWordOracle() {
+        return Optional.ofNullable(englishOracle);
+    }
+
+    private static final class EnglishDatOracle implements EnglishWordOracle {
+        private final EnglishDatReader english;
+
+        private EnglishDatOracle(EnglishDatReader english) {
+            this.english = english;
+        }
+
+        @Override
+        public Optional<String> lookupCanonical(String lowerWord) {
+            if (lowerWord == null || lowerWord.isEmpty()) {
+                return Optional.empty();
+            }
+            Optional<EnglishDatReader.WordEntry> entry = english.lookup(lowerWord);
+            if (entry.isEmpty() || entry.get().surfaces().isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(entry.get().surfaces().get(0));
+        }
+
+        @Override
+        public double englishVsJapaneseScore(String lowerWord) {
+            if (lowerWord == null || lowerWord.isEmpty()) {
+                return 0.0;
+            }
+            return english.typedScore(lowerWord);
+        }
+
+        @Override
+        public int maxWordLength() {
+            return english.maxLen() > 0 ? english.maxLen() : DEFAULT_MAX_WORD_LENGTH;
+        }
     }
 
     private ConversionResult deadlineResult(long startNanos) {

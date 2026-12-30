@@ -163,6 +163,15 @@ public final class CharLmRunner implements CharLmBackend {
         return rev;
     }
 
+    /** Estimated resident weight memory in bytes (avoiding double-counting shared bidir weights). */
+    public long estimatedWeightMemoryBytes() {
+        long bytes = fwd.estimatedWeightMemoryBytes();
+        if (rev != null && rev != fwd) {
+            bytes += rev.estimatedWeightMemoryBytes();
+        }
+        return bytes;
+    }
+
     public MitsumeConfig config() {
         return config;
     }

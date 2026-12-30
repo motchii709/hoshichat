@@ -48,7 +48,7 @@ public final class MitsumeModelBundle implements AutoCloseable {
     private final MitsumeVocab vocab;
     private final MtsmDictReader lexicon;
     private final EnglishDatReader english;
-    private final SafeTensorsFile safeTensors;
+    private SafeTensorsFile safeTensors;
     private volatile boolean closed;
 
     private MitsumeModelBundle(
@@ -257,8 +257,20 @@ public final class MitsumeModelBundle implements AutoCloseable {
         return english;
     }
 
-    public SafeTensorsFile safeTensors() {
+    public synchronized SafeTensorsFile safeTensors() {
         return safeTensors;
+    }
+
+    /**
+     * Closes and releases the {@link SafeTensorsFile} handle early once weights have been
+     * quantized into memory, keeping lexicon/english/config/vocab intact.
+     */
+    public synchronized void releaseSafeTensors() {
+        if (safeTensors != null) {
+            SafeTensorsFile st = safeTensors;
+            safeTensors = null;
+            closeQuietly(st);
+        }
     }
 
     public boolean isClosed() {
@@ -271,7 +283,7 @@ public final class MitsumeModelBundle implements AutoCloseable {
             return;
         }
         closed = true;
-        closeQuietly(safeTensors);
+        releaseSafeTensors();
         lexicon.close();
     }
 }

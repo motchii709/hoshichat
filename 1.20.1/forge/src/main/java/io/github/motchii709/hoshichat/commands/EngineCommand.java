@@ -70,14 +70,13 @@ public class EngineCommand {
 
     public static int bench(CommandContext<CommandSourceStack> ctx) {
         String romaji = ctx.getArgument("romaji", String.class);
-        String hiragana = Converter.romajiToHiragana(romaji);
         CommandSourceStack source = ctx.getSource();
         MinecraftServer server = source.getServer();
         source.sendSuccess(() -> HoshiChatCommand.getComponent(
-                "§7ベンチマーク実行中: §f" + romaji + " §7→ §f" + hiragana), false);
+                "§7ベンチマーク実行中: §f" + romaji), false);
         HoshiChatEngineService.get().benchAsync(
                 romaji,
-                hiragana,
+                Converter::romajiToHiragana,
                 msg -> server.execute(() -> source.sendSuccess(() -> HoshiChatCommand.getComponent(msg), false))
         );
         return Command.SINGLE_SUCCESS;
