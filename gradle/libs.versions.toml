@@ -6,6 +6,8 @@ mixin = "0.8.7"
 neoforged-moddev = "2.0.141"
 slf4j-api = "1.8.0-beta4"
 jspecify = "1.0.0"
+junit-bom = "5.11.4"
+gson = "2.10.1"
 
 [libraries]
 fabric-api = { module = "net.fabricmc.fabric-api:fabric-api" }
@@ -22,6 +24,10 @@ neoforged-moddev-gradle = { module = "net.neoforged:moddev-gradle", version.ref 
 parchment-data = { module = "org.parchmentmc.data:parchment" }
 slf4j-api = { module = "org.slf4j:slf4j-api", version.ref = "slf4j-api" }
 jspecify = { module = "org.jspecify:jspecify", version.ref = "jspecify" }
+gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit-bom" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
 
 configured = { module = "curse.maven:configured-457570" }
 forgeconfigscreens = { module = "maven.modrinth:forge-config-screens" }

@@ -1,4 +1,6 @@
+import net.meatwo310.mdk.build.bundleEngineModulesIntoJar
 import net.meatwo310.mdk.build.configureCiRuntimeMods
+import net.meatwo310.mdk.build.resolveEngineMainSourceSets
 import net.meatwo310.mdk.build.supportsGameTestServer
 import org.gradle.api.file.DuplicatesStrategy
 
@@ -25,6 +27,7 @@ val javaVersion = project.property("javaVersion").toString()
 val commonProject = ":$minecraftVersion-common"
 val sharedCommonProject = ":common"
 evaluationDependsOn(sharedCommonProject)
+val engineSourceSets = resolveEngineMainSourceSets()
 val loaderVersionRange = project.findProperty("loaderVersionRange")?.toString()
 val parchmentMinecraftVersion = project.findProperty("parchmentMinecraftVersion")?.toString()
 val parchmentMappingsVersion = project.findProperty("parchmentMappingsVersion")?.toString()
@@ -108,6 +111,9 @@ neoForge {
             sourceSet(sourceSets.main.get())
             sourceSet(project(commonProject).sourceSets.main.get())
             sourceSet(project(sharedCommonProject).sourceSets.main.get())
+            for (engineSourceSet in engineSourceSets) {
+                sourceSet(engineSourceSet)
+            }
         }
     }
 }
@@ -142,3 +148,5 @@ tasks.jar {
     from(project(commonProject).sourceSets.main.get().output)
     from(project(sharedCommonProject).sourceSets.main.get().output)
 }
+
+bundleEngineModulesIntoJar(engineSourceSets)

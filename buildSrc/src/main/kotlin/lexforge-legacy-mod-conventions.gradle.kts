@@ -28,6 +28,7 @@ val forgeFullVersion = "$minecraftVersion-$forgeVersion"
 val commonProject = ":$minecraftVersion-common"
 val sharedCommonProject = ":common"
 evaluationDependsOn(sharedCommonProject)
+val engineSourceSets = resolveEngineMainSourceSets()
 configureCiRuntimeMods()
 
 dependencies {
@@ -106,6 +107,9 @@ legacyForge {
             sourceSet(sourceSets.main.get())
             sourceSet(project(commonProject).sourceSets.main.get())
             sourceSet(project(sharedCommonProject).sourceSets.main.get())
+            for (engineSourceSet in engineSourceSets) {
+                sourceSet(engineSourceSet)
+            }
         }
     }
 }
@@ -166,3 +170,5 @@ tasks.jar {
     from(project(sharedCommonProject).sourceSets.main.get().output)
     manifest.attributes(mapOf("MixinConfigs" to "$modId.mixins.json"))
 }
+
+bundleEngineModulesIntoJar(engineSourceSets)

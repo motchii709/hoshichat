@@ -16,6 +16,17 @@ plugins {
 /// Common ///
 include("common")
 
+/// Pure Java Neural IME Engine Modules ///
+fun includeEngine(name: String, dir: String) {
+    include(name)
+    project(":$name").projectDir = file("engine/$dir")
+}
+
+includeEngine("engine-api", "api")
+includeEngine("engine-safetensors", "safetensors")
+includeEngine("engine-mitsume", "mitsume")
+includeEngine("engine-zenz", "zenz")
+
 fun includeMc(minecraftVersion: String, kind: String) {
     val projectName = "$minecraftVersion-$kind"
     include(projectName)
@@ -66,8 +77,10 @@ includeMc("26.1.2", "neo")
 // includeMc("26.2", "fabric")
 // includeMc("26.2", "neo")
 
+val engineProjectNames = setOf("engine-api", "engine-safetensors", "engine-mitsume", "engine-zenz")
+
 val ciBuildProjectNames = rootProject.children
     .map { it.name }
-    .filterNot { it == "common" || it.endsWith("-common") }
+    .filterNot { it == "common" || it.endsWith("-common") || it in engineProjectNames }
 
 gradle.extensions.extraProperties["ciBuildProjectNames"] = ciBuildProjectNames
