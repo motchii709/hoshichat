@@ -60,11 +60,15 @@ public final class ZenzModelBundle implements AutoCloseable {
         Objects.requireNonNull(weightsPath, "weightsPath");
 
         ZenzConfig config = ZenzConfig.fromPath(configPath);
+        int reservedOutput = Math.min(
+                ZenzTokenizer.DEFAULT_RESERVED_OUTPUT_TOKENS,
+                Math.max(0, config.maxPositionEmbeddings() - 1)
+        );
         ZenzTokenizer tokenizer = ZenzTokenizer.load(
                 vocabPath,
                 mergesPath,
                 config.maxPositionEmbeddings(),
-                ZenzTokenizer.DEFAULT_RESERVED_OUTPUT_TOKENS
+                reservedOutput
         );
         if (tokenizer.vocabSize() != config.vocabSize()) {
             throw new IOException(

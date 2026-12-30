@@ -44,7 +44,16 @@ public final class ZenzEngineProvider implements EngineProvider {
         Path weightsPath = resolveFile(spec, modelRootDir, ZenzModelBundle.WEIGHTS_FILE);
 
         ZenzModelBundle bundle = ZenzModelBundle.open(configPath, vocabPath, mergesPath, weightsPath);
-        return new ZenzP0ConversionEngine(spec.modelId(), bundle);
+        try {
+            return new ZenzConversionEngine(spec.modelId(), bundle);
+        } catch (RuntimeException e) {
+            try {
+                bundle.close();
+            } catch (Exception closeError) {
+                e.addSuppressed(closeError);
+            }
+            throw e;
+        }
     }
 
     private static Path resolveFile(ModelSpec spec, Path modelRootDir, String fileName) {
