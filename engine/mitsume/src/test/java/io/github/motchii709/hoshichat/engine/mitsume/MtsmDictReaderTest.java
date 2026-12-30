@@ -1,5 +1,6 @@
 package io.github.motchii709.hoshichat.engine.mitsume;
 
+import io.github.motchii709.hoshichat.engine.api.JapaneseWordOracle;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -88,6 +89,28 @@ class MtsmDictReaderTest {
 
             assertTrue(reader.lookup("そんざいしない").isEmpty());
             assertEquals(-1, reader.lookupIndex("か"));
+
+            JapaneseWordOracle jaOracle = new JapaneseWordOracle() {
+                @Override
+                public boolean containsReading(String hiragana) {
+                    if (hiragana == null || hiragana.isEmpty()) {
+                        return false;
+                    }
+                    return reader.lookupIndex(hiragana) >= 0;
+                }
+
+                @Override
+                public int maxReadingLength() {
+                    return reader.maxSpan();
+                }
+            };
+            assertTrue(jaOracle.containsReading("みつめ"));
+            assertTrue(jaOracle.containsReading("かんじょう"));
+            assertFalse(jaOracle.containsReading("そんざいしない"));
+            assertFalse(jaOracle.containsReading("か"));
+            assertFalse(jaOracle.containsReading(""));
+            assertFalse(jaOracle.containsReading(null));
+            assertEquals(16, jaOracle.maxReadingLength());
         }
     }
 

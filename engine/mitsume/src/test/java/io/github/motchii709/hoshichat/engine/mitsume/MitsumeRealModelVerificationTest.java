@@ -5,6 +5,7 @@ import io.github.motchii709.hoshichat.engine.api.ConversionRequest;
 import io.github.motchii709.hoshichat.engine.api.ConversionResult;
 import io.github.motchii709.hoshichat.engine.api.EngineOptions;
 import io.github.motchii709.hoshichat.engine.api.EnglishWordOracle;
+import io.github.motchii709.hoshichat.engine.api.JapaneseWordOracle;
 import io.github.motchii709.hoshichat.engine.api.ModelRegistry;
 import io.github.motchii709.hoshichat.engine.api.ModelSpec;
 import io.github.motchii709.hoshichat.engine.api.RomajiEnglishSegmenter;
@@ -144,14 +145,28 @@ class MitsumeRealModelVerificationTest {
                     EnglishWordOracle.defaultMinecraftOracle(),
                     engine.englishWordOracle().orElse(null)
             );
-            verifyMixedRomaji(engine, oracle, "minecrafthatanosii", List.of("Minecraft", "楽しい"));
-            verifyMixedRomaji(engine, oracle, "forgedemodwoireru", List.of("Forge", "Mod"));
+            JapaneseWordOracle japaneseOracle = engine.japaneseWordOracle().orElse(null);
+            verifyMixedRomaji(engine, oracle, japaneseOracle, "minecrafthatanosii", List.of("Minecraft", "楽しい"));
+            verifyMixedRomaji(engine, oracle, japaneseOracle, "forgedemodwoireru", List.of("Forge", "Mod"));
+            verifyMixedRomaji(engine, oracle, japaneseOracle, "logindekinai", List.of("login", "できない"));
+            verifyMixedRomaji(engine, oracle, japaneseOracle, "linuxdeugoku", List.of("Linux", "動く"));
+            verifyMixedRomaji(engine, oracle, japaneseOracle, "sharesite", List.of("share", "して"));
+            verifyMixedRomaji(engine, oracle, japaneseOracle, "Googlehakensaku", List.of("Google", "検索"));
+            String urlOutput = verifyMixedRomaji(
+                    engine, oracle, japaneseOracle,
+                    "https://github.com/motchii709/hoshichat womite",
+                    List.of("https://github.com/motchii709/hoshichat"));
+            assertTrue(
+                    urlOutput.contains("見て") || urlOutput.contains("みて"),
+                    "[" + spec.modelId() + "] Expected '" + urlOutput + "' to contain '見て' or 'みて'"
+            );
         }
     }
 
-    private static void verifyMixedRomaji(
+    private static String verifyMixedRomaji(
             MitsumeConversionEngine engine,
             EnglishWordOracle oracle,
+            JapaneseWordOracle japaneseOracle,
             String rawRomaji,
             List<String> expectedSubstrings) {
         AtomicBoolean anyFallback = new AtomicBoolean(false);
@@ -162,6 +177,7 @@ class MitsumeRealModelVerificationTest {
                 Map.of(),
                 Map.of(),
                 oracle,
+                japaneseOracle,
                 MitsumeRealModelVerificationTest::simpleRomajiToHiragana,
                 (hira, ctx) -> {
                     ConversionResult res = engine.convert(requestOf(hira, ctx));
@@ -189,6 +205,7 @@ class MitsumeRealModelVerificationTest {
                             + "') to contain '" + expected + "'"
             );
         }
+        return output;
     }
 
     private static void assertCaseMatches(ModelSpec spec, TestCase tc, ConversionResult result) {

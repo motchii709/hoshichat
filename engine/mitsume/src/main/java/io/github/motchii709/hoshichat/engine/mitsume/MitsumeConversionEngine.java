@@ -5,6 +5,7 @@ import io.github.motchii709.hoshichat.engine.api.ConversionEngine;
 import io.github.motchii709.hoshichat.engine.api.ConversionRequest;
 import io.github.motchii709.hoshichat.engine.api.ConversionResult;
 import io.github.motchii709.hoshichat.engine.api.EnglishWordOracle;
+import io.github.motchii709.hoshichat.engine.api.JapaneseWordOracle;
 import io.github.motchii709.hoshichat.engine.mitsume.decode.ThreeTierConfig;
 import io.github.motchii709.hoshichat.engine.mitsume.decode.ThreeTierFusionDecoder;
 import io.github.motchii709.hoshichat.engine.mitsume.lattice.LatticeBuilder;
@@ -45,6 +46,7 @@ public final class MitsumeConversionEngine implements ConversionEngine {
     private final ThreeTierFusionDecoder decoder;
     private final MitsumeConfig.PruneConfig pruneConfig;
     private final EnglishWordOracle englishOracle;
+    private final JapaneseWordOracle japaneseOracle;
     private final Object inferLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
@@ -103,6 +105,8 @@ public final class MitsumeConversionEngine implements ConversionEngine {
         this.pruneConfig = pruneConfig != null ? pruneConfig : MitsumeConfig.PruneConfig.defaults();
         EnglishDatReader english = bundle.english();
         this.englishOracle = english != null ? new EnglishDatOracle(english) : null;
+        MtsmDictReader lexicon = bundle.lexicon();
+        this.japaneseOracle = lexicon != null ? new MtsmDictJapaneseOracle(lexicon) : null;
     }
 
     @Override
@@ -259,6 +263,37 @@ public final class MitsumeConversionEngine implements ConversionEngine {
     @Override
     public Optional<EnglishWordOracle> englishWordOracle() {
         return Optional.ofNullable(englishOracle);
+    }
+
+    @Override
+    public Optional<JapaneseWordOracle> japaneseWordOracle() {
+        return Optional.ofNullable(japaneseOracle);
+    }
+
+    private final class MtsmDictJapaneseOracle implements JapaneseWordOracle {
+        private final MtsmDictReader lexicon;
+
+        private MtsmDictJapaneseOracle(MtsmDictReader lexicon) {
+            this.lexicon = lexicon;
+        }
+
+        @Override
+        public boolean containsReading(String hiragana) {
+            if (hiragana == null || hiragana.isEmpty() || !isReady()) {
+                return false;
+            }
+            try {
+                return lexicon.lookupIndex(hiragana) >= 0;
+            } catch (IllegalStateException e) {
+                return false;
+            }
+        }
+
+        @Override
+        public int maxReadingLength() {
+            int span = lexicon.maxSpan();
+            return span > 0 ? span : 16;
+        }
     }
 
     private static final class EnglishDatOracle implements EnglishWordOracle {
