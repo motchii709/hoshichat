@@ -12,18 +12,48 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
- * Deterministic segmenter that detects English words embedded inline within
- * Japanese romaji chat inputs (e.g. {@code minecrafthatanosii} -&gt;
- * {@code Minecraft} + {@code hatanosii}) while avoiding false splits on pure
- * Japanese romaji (e.g. {@code modoru} stays intact).
+ * IME-grade deterministic segmenter that separates English words and protected
+ * literal spans (URLs, filenames/domains, versions, mentions, {@code snake_case},
+ * backtick escapes, and Minecraft formatting codes) from Japanese romaji while
+ * using a Viterbi Japanese-vs-English lattice to avoid false splits on pure
+ * Japanese input.
  */
 public final class RomajiEnglishSegmenter {
     private static final double MIN_WHOLE_TOKEN_ORACLE_SCORE = 0.15;
     private static final double SPAN_COUNT_PENALTY = 2.5;
+    private static final double DEFAULT_ORACLE_BONUS = 1.5;
+    private static final double USER_DICT_BONUS = 0.5;
     private static final int MIN_INLINE_ENGLISH_LEN = 3;
     private static final int MIN_INLINE_DICT_LEN = 5;
+    private static final int MIN_SURU_STEM_LEN = 4;
+    private static final int MAX_JAPANESE_SCAN_CHARS = 24;
+
     private static final Set<String> ALLOWED_MINECRAFT_ACRONYMS = Set.of(
             "fps", "tps", "mod", "mods", "api", "gui", "pvp", "pve", "npc", "exp", "xp"
+    );
+
+    private static final Set<String> PROTECTED_EXTENSIONS = Set.of(
+            "json", "toml", "yml", "yaml", "txt", "md", "java", "kt", "kts",
+            "gradle", "jar", "zip", "png", "jpg", "gif", "mp4", "cfg",
+            "properties", "log", "dict", "mdict", "safetensors",
+            "com", "net", "org", "jp", "io", "dev", "gg", "moe"
+    );
+
+    private static final String[] SURU_SUFFIXES = {
+            "shimasu", "simasu", "shinai", "sinai",
+            "shita", "sita", "shite", "site",
+            "shiyo", "siyo", "shyou", "syou",
+            "suru", "sare", "deki"
+    };
+
+    private static final Set<String> BUILTIN_JP_READINGS = Set.of(
+            "は", "が", "を", "に", "で", "の", "と", "も", "へ",
+            "から", "まで", "より",
+            "です", "ます", "する", "した", "して", "しない", "します",
+            "ない", "できる", "できない", "たのしい", "もどる", "もどす",
+            "もどった", "せってい", "いれる", "あそぶ", "はなそう",
+            "つかう", "ためる", "みる", "おく", "おちた", "うごく",
+            "つらい", "はつでんき"
     );
 
     private RomajiEnglishSegmenter() {
@@ -39,15 +69,29 @@ public final class RomajiEnglishSegmenter {
     }
 
     /**
-     * Splits {@code input} into English and non-English (romaji / literal) segments,
-     * preserving whitespace, non-ASCII characters, and Minecraft {@code §.} formatting codes.
-     * Adjacent non-English segments are merged.
+     * Backward-compatible overload without an external {@link JapaneseWordOracle}.
      */
     public static List<Segment> segment(
             String input,
             Map<String, String> userDict,
             Map<String, String> serverDict,
             EnglishWordOracle oracle,
+            Function<String, String> romajiToHiragana
+    ) {
+        return segment(input, userDict, serverDict, oracle, null, romajiToHiragana);
+    }
+
+    /**
+     * Splits {@code input} into English/protected-literal and non-English (romaji / literal)
+     * segments, preserving whitespace, non-ASCII characters, and Minecraft {@code §.}
+     * formatting codes. Adjacent non-English segments are merged.
+     */
+    public static List<Segment> segment(
+            String input,
+            Map<String, String> userDict,
+            Map<String, String> serverDict,
+            EnglishWordOracle oracle,
+            JapaneseWordOracle japaneseOracle,
             Function<String, String> romajiToHiragana
     ) {
         Objects.requireNonNull(input, "input must not be null");
@@ -58,6 +102,7 @@ public final class RomajiEnglishSegmenter {
         }
 
         EnglishWordOracle effectiveOracle = oracle != null ? oracle : EnglishWordOracle.EmptyOracle.INSTANCE;
+        JapaneseWordOracle effectiveJpOracle = japaneseOracle != null ? japaneseOracle : JapaneseWordOracle.empty();
         DictOverlay dictOverlay = DictOverlay.from(userDict, serverDict);
         int maxWordLen = Math.max(effectiveOracle.maxWordLength(), dictOverlay.maxKeyLength());
 
@@ -66,43 +111,88 @@ public final class RomajiEnglishSegmenter {
         int len = input.length();
         while (i < len) {
             char c = input.charAt(i);
-            // Preserve Minecraft formatting code pairs (§.) verbatim so codes never merge into romaji tokens
+
+            // 1. Minecraft formatting code pairs (§.)
             if (c == '§' && i + 1 < len) {
-                appendSegment(raw, false, input.substring(i, i + 2));
+                appendSegment(raw, false, input.substring(i, i + 2), false);
                 i += 2;
                 continue;
             }
+
+            // 2. Backtick inline escape: `xyzzy` -> Segment(true, "xyzzy")
+            if (c == '`') {
+                int close = input.indexOf('`', i + 1);
+                if (close > i + 1) {
+                    appendSegment(raw, true, input.substring(i + 1, close), false);
+                    i = close + 1;
+                    continue;
+                }
+                appendSegment(raw, false, "`", false);
+                i++;
+                continue;
+            }
+
+            // 3. URLs: https?://\S+ or www\.\S+
+            int urlEnd = matchUrlEnd(input, i);
+            if (urlEnd > i) {
+                appendSegment(raw, true, input.substring(i, urlEnd), false);
+                i = urlEnd;
+                continue;
+            }
+
+            // 4. Mentions: @[A-Za-z0-9_]{2,}
+            int mentionEnd = matchMentionEnd(input, i);
+            if (mentionEnd > i) {
+                appendSegment(raw, true, input.substring(i, mentionEnd), false);
+                i = mentionEnd;
+                continue;
+            }
+
+            // 5. Version numbers: v?\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?
+            int versionEnd = matchVersionEnd(input, i);
+            if (versionEnd > i) {
+                appendSegment(raw, true, input.substring(i, versionEnd), false);
+                i = versionEnd;
+                continue;
+            }
+
+            // 6. Filenames and domains with protected extensions
+            int fileEnd = matchFilenameOrDomainEnd(input, i);
+            if (fileEnd > i) {
+                appendSegment(raw, true, input.substring(i, fileEnd), false);
+                i = fileEnd;
+                continue;
+            }
+
+            // 7. snake_case identifiers
+            int snakeEnd = matchSnakeCaseEnd(input, i);
+            if (snakeEnd > i) {
+                appendSegment(raw, true, input.substring(i, snakeEnd), false);
+                i = snakeEnd;
+                continue;
+            }
+
+            // 8. Contiguous ASCII letter tokens -> Viterbi lattice
             if (isAsciiLetter(c)) {
                 int end = i + 1;
                 while (end < len && isAsciiLetter(input.charAt(end))) {
                     end++;
                 }
                 String token = input.substring(i, end);
-                segmentAsciiToken(token, dictOverlay, effectiveOracle, maxWordLen, romajiToHiragana, raw);
+                segmentAsciiToken(token, dictOverlay, effectiveOracle, effectiveJpOracle, maxWordLen, romajiToHiragana, raw);
                 i = end;
                 continue;
             }
-            int end = i + 1;
-            while (end < len) {
-                char next = input.charAt(end);
-                if (isAsciiLetter(next) || (next == '§' && end + 1 < len)) {
-                    break;
-                }
-                end++;
-            }
-            appendSegment(raw, false, input.substring(i, end));
-            i = end;
+
+            // 9. Literal whitespace, punctuation, digits, or non-ASCII text
+            appendSegment(raw, false, input.substring(i, i + 1), false);
+            i++;
         }
         return List.copyOf(raw);
     }
 
     /**
-     * Segments {@code rawInput}, passes English tokens verbatim while converting romaji spans
-     * through {@code romajiToHiragana} and {@code hiraganaConverter}, and preserves whitespace,
-     * non-ASCII characters, and Minecraft {@code §.} formatting codes intact.
-     *
-     * <p>Maintains a rolling context string seeded from {@code initialContext} so that English
-     * words immediately preceding Japanese text are visible to {@code hiraganaConverter}.
+     * Backward-compatible overload without an external {@link JapaneseWordOracle}.
      */
     public static String convertSegmented(
             String rawInput,
@@ -113,11 +203,41 @@ public final class RomajiEnglishSegmenter {
             Function<String, String> romajiToHiragana,
             BiFunction<String, String, String> hiraganaConverter
     ) {
+        return convertSegmented(
+                rawInput,
+                initialContext,
+                userDict,
+                serverDict,
+                oracle,
+                null,
+                romajiToHiragana,
+                hiraganaConverter
+        );
+    }
+
+    /**
+     * Segments {@code rawInput}, passes English/protected tokens verbatim while converting
+     * romaji spans through {@code romajiToHiragana} and {@code hiraganaConverter}, and
+     * preserves whitespace, non-ASCII characters, and Minecraft {@code §.} formatting codes.
+     *
+     * <p>Maintains a rolling context string seeded from {@code initialContext} so that English
+     * words immediately preceding Japanese text are visible to {@code hiraganaConverter}.
+     */
+    public static String convertSegmented(
+            String rawInput,
+            String initialContext,
+            Map<String, String> userDict,
+            Map<String, String> serverDict,
+            EnglishWordOracle oracle,
+            JapaneseWordOracle japaneseOracle,
+            Function<String, String> romajiToHiragana,
+            BiFunction<String, String, String> hiraganaConverter
+    ) {
         Objects.requireNonNull(rawInput, "rawInput must not be null");
         Objects.requireNonNull(romajiToHiragana, "romajiToHiragana must not be null");
         Objects.requireNonNull(hiraganaConverter, "hiraganaConverter must not be null");
 
-        List<Segment> segments = segment(rawInput, userDict, serverDict, oracle, romajiToHiragana);
+        List<Segment> segments = segment(rawInput, userDict, serverDict, oracle, japaneseOracle, romajiToHiragana);
         if (segments.isEmpty()) {
             return "";
         }
@@ -148,7 +268,6 @@ public final class RomajiEnglishSegmenter {
         while (i < len) {
             char c = text.charAt(i);
             if (c == '§' && i + 1 < len) {
-                // Keep formatting codes in output without polluting conversion context
                 out.append(text, i, i + 2);
                 i += 2;
                 continue;
@@ -188,6 +307,7 @@ public final class RomajiEnglishSegmenter {
             String token,
             DictOverlay dictOverlay,
             EnglishWordOracle oracle,
+            JapaneseWordOracle japaneseOracle,
             int maxWordLen,
             Function<String, String> romajiToHiragana,
             List<Segment> out
@@ -195,14 +315,56 @@ public final class RomajiEnglishSegmenter {
         int n = token.length();
         double[] dpScore = new double[n + 1];
         int[] nextIdx = new int[n + 1];
+        boolean[] isEnglishEdge = new boolean[n + 1];
         String[] chosenCanonical = new String[n + 1];
         for (int i = 0; i <= n; i++) {
             nextIdx[i] = -1;
         }
 
         int upperLimit = Math.min(n, Math.max(1, maxWordLen));
+        int jpUpperLimit = Math.min(n, Math.max(MAX_JAPANESE_SCAN_CHARS, japaneseOracle.maxReadingLength() * 3));
+        EnglishWordOracle defaultOracle = EnglishWordOracle.defaultMinecraftOracle();
+
         for (int i = n - 1; i >= 0; i--) {
+            // Default baseline: consume 1 char as non-English
             dpScore[i] = dpScore[i + 1];
+            nextIdx[i] = i + 1;
+            isEnglishEdge[i] = false;
+
+            // Evaluate Japanese reading edges in the Viterbi lattice
+            boolean startsUpperMidToken = i > 0 && isUppercaseAscii(token.charAt(i));
+            if (!startsUpperMidToken && isValidLeftBoundary(token, i, romajiToHiragana)) {
+                int jpMaxEnd = Math.min(n, i + jpUpperLimit);
+                for (int j = i + 2; j <= jpMaxEnd; j++) {
+                    if (!isValidRightBoundary(token, j)) {
+                        continue;
+                    }
+                    if (hasUppercaseInside(token, i + 1, j)) {
+                        break;
+                    }
+                    String subLower = token.substring(i, j).toLowerCase(Locale.ROOT);
+                    if (hasOddRomaji(subLower, romajiToHiragana)) {
+                        continue;
+                    }
+                    String hira = romajiToHiragana.apply(subLower);
+                    if (hira.isEmpty()) {
+                        continue;
+                    }
+                    double jpGain = scoreJapaneseReading(hira, japaneseOracle);
+                    if (jpGain <= 0.0) {
+                        continue;
+                    }
+                    double candidateScore = jpGain + dpScore[j];
+                    if (candidateScore > dpScore[i] + 1e-9) {
+                        dpScore[i] = candidateScore;
+                        nextIdx[i] = j;
+                        isEnglishEdge[i] = false;
+                        chosenCanonical[i] = null;
+                    }
+                }
+            }
+
+            // Evaluate English oracle / dict / plural edges
             int maxEnd = Math.min(n, i + upperLimit);
             for (int j = maxEnd; j > i; j--) {
                 int spanLen = j - i;
@@ -210,113 +372,201 @@ public final class RomajiEnglishSegmenter {
                 String word = token.substring(i, j);
                 String lower = word.toLowerCase(Locale.ROOT);
 
-                String exactDict = dictOverlay.lookupExact(word);
-                String ciDict = exactDict == null ? dictOverlay.lookupCaseInsensitive(lower) : null;
-                boolean inUserOrServer = exactDict != null || ciDict != null;
-                Optional<String> oracleHit = inUserOrServer ? Optional.empty() : oracle.lookupCanonical(lower);
-                if (!inUserOrServer && oracleHit.isEmpty()) {
+                if (isLaughter(lower)) {
                     continue;
                 }
 
-                String canonical = exactDict != null
-                        ? exactDict
-                        : (ciDict != null ? ciDict : oracleHit.get());
-                double oracleScore = inUserOrServer ? 1.0 : oracle.englishVsJapaneseScore(lower);
-
-                if (!shouldAcceptSpan(
-                        token,
-                        i,
-                        j,
-                        word,
-                        lower,
-                        canonical,
-                        isWholeToken,
-                        inUserOrServer,
-                        exactDict != null,
-                        oracleScore,
-                        romajiToHiragana
-                )) {
-                    continue;
+                CandidateMatch match = lookupEnglishCandidate(word, lower, dictOverlay, oracle, defaultOracle);
+                if (match != null) {
+                    if (shouldAcceptOracleSpan(
+                            token,
+                            i,
+                            j,
+                            word,
+                            lower,
+                            match,
+                            isWholeToken,
+                            romajiToHiragana
+                    )) {
+                        String display = preserveShiftCasing(word, match.canonical, match.inUserOrServer);
+                        double spanGain = spanLen
+                                + 0.4 * Math.max(0, spanLen - 3)
+                                - SPAN_COUNT_PENALTY
+                                + (match.inUserOrServer ? USER_DICT_BONUS : 0.0)
+                                + (match.inDefaultOracle ? DEFAULT_ORACLE_BONUS : 0.0)
+                                + (Math.max(0.0, match.oracleScore) * 0.1);
+                        double candidateScore = spanGain + dpScore[j];
+                        if (candidateScore > dpScore[i] + 1e-9) {
+                            dpScore[i] = candidateScore;
+                            nextIdx[i] = j;
+                            isEnglishEdge[i] = true;
+                            chosenCanonical[i] = display;
+                        }
+                    }
                 }
+            }
 
-                boolean inDefaultOracle = !inUserOrServer
-                        && EnglishWordOracle.defaultMinecraftOracle().lookupCanonical(lower).isPresent();
-                double spanGain = spanLen
-                        + 0.4 * Math.max(0, spanLen - 3)
-                        - SPAN_COUNT_PENALTY
-                        + (inUserOrServer ? 0.5 : 0.0)
-                        + (inDefaultOracle ? 1.5 : 0.0)
-                        + (Math.max(0.0, oracleScore) * 0.1);
-                double candidateScore = spanGain + dpScore[j];
-                if (candidateScore > dpScore[i] + 1e-9) {
-                    dpScore[i] = candidateScore;
-                    nextIdx[i] = j;
-                    chosenCanonical[i] = canonical;
+            // Evaluate unregistered CamelCase / Shift-started English spans
+            if (isUppercaseAscii(token.charAt(i))) {
+                int maxCamelEnd = Math.min(n, i + upperLimit);
+                for (int j = maxCamelEnd; j >= i + MIN_INLINE_ENGLISH_LEN; j--) {
+                    String word = token.substring(i, j);
+                    String lower = word.toLowerCase(Locale.ROOT);
+                    if (isLaughter(lower)) {
+                        continue;
+                    }
+                    if (!shouldAcceptUnregisteredCapitalizedSpan(token, i, j, word, lower, romajiToHiragana)) {
+                        continue;
+                    }
+                    boolean internalCamel = hasInternalCamelCase(word);
+                    double spanGain = (j - i)
+                            + 0.35 * Math.max(0, (j - i) - 3)
+                            - SPAN_COUNT_PENALTY
+                            + (internalCamel ? 1.2 : 0.2);
+                    double candidateScore = spanGain + dpScore[j];
+                    if (candidateScore > dpScore[i] + 1e-9) {
+                        dpScore[i] = candidateScore;
+                        nextIdx[i] = j;
+                        isEnglishEdge[i] = true;
+                        chosenCanonical[i] = word;
+                    }
                 }
             }
         }
 
         int pos = 0;
         while (pos < n) {
-            if (nextIdx[pos] > pos) {
-                appendSegment(out, true, chosenCanonical[pos]);
+            if (isEnglishEdge[pos] && nextIdx[pos] > pos) {
+                appendSegment(out, true, chosenCanonical[pos], pos > 0);
                 pos = nextIdx[pos];
             } else {
                 int start = pos;
-                pos++;
-                while (pos < n && nextIdx[pos] <= pos) {
-                    pos++;
+                while (pos < n && !isEnglishEdge[pos]) {
+                    pos = Math.max(pos + 1, nextIdx[pos]);
                 }
-                appendSegment(out, false, token.substring(start, pos));
+                appendSegment(out, false, token.substring(start, pos), false);
             }
         }
     }
 
-    private static boolean shouldAcceptSpan(
+    private static double scoreJapaneseReading(String hira, JapaneseWordOracle japaneseOracle) {
+        if (hira.length() <= japaneseOracle.maxReadingLength() && japaneseOracle.containsReading(hira)) {
+            return hira.length() * 1.1;
+        }
+        if (BUILTIN_JP_READINGS.contains(hira)) {
+            return hira.length() == 1 ? 0.6 : hira.length() * 0.9;
+        }
+        return 0.0;
+    }
+
+    private static CandidateMatch lookupEnglishCandidate(
+            String word,
+            String lower,
+            DictOverlay dictOverlay,
+            EnglishWordOracle oracle,
+            EnglishWordOracle defaultOracle
+    ) {
+        String exactDict = dictOverlay.lookupExact(word);
+        if (exactDict != null) {
+            return new CandidateMatch(exactDict, true, true, false, 1.0, false);
+        }
+        String ciDict = dictOverlay.lookupCaseInsensitive(lower);
+        if (ciDict != null) {
+            return new CandidateMatch(ciDict, true, false, false, 1.0, false);
+        }
+        Optional<String> oracleHit = oracle.lookupCanonical(lower);
+        if (oracleHit.isPresent()) {
+            boolean inDefault = defaultOracle.lookupCanonical(lower).isPresent();
+            double score = oracle.englishVsJapaneseScore(lower);
+            return new CandidateMatch(oracleHit.get(), false, false, inDefault, score, false);
+        }
+
+        // Plural -s / -es lookup against dict overlay and oracle
+        if (lower.length() >= 4 && lower.endsWith("s")) {
+            CandidateMatch singular = lookupSingular(lower, lower.length() - 1, "s", dictOverlay, oracle, defaultOracle);
+            if (singular != null) {
+                return singular;
+            }
+            if (lower.length() >= 5 && lower.endsWith("es")) {
+                return lookupSingular(lower, lower.length() - 2, "es", dictOverlay, oracle, defaultOracle);
+            }
+        }
+        return null;
+    }
+
+    private static CandidateMatch lookupSingular(
+            String lower,
+            int stemLen,
+            String suffix,
+            DictOverlay dictOverlay,
+            EnglishWordOracle oracle,
+            EnglishWordOracle defaultOracle
+    ) {
+        String stem = lower.substring(0, stemLen);
+        if (stem.length() < MIN_INLINE_ENGLISH_LEN) {
+            return null;
+        }
+        String ciDict = dictOverlay.lookupCaseInsensitive(stem);
+        if (ciDict != null) {
+            return new CandidateMatch(ciDict + suffix, true, false, false, 1.0, true);
+        }
+        Optional<String> oracleHit = oracle.lookupCanonical(stem);
+        if (oracleHit.isEmpty()) {
+            return null;
+        }
+        String baseCanonical = oracleHit.get();
+        if (isAllUppercaseAscii(baseCanonical) && !ALLOWED_MINECRAFT_ACRONYMS.contains(stem)) {
+            return null;
+        }
+        boolean inDefault = defaultOracle.lookupCanonical(stem).isPresent();
+        double score = oracle.englishVsJapaneseScore(stem);
+        return new CandidateMatch(baseCanonical + suffix, false, false, inDefault, score, true);
+    }
+
+    private static boolean shouldAcceptOracleSpan(
             String token,
             int i,
             int j,
             String word,
             String lower,
-            String canonical,
+            CandidateMatch match,
             boolean isWholeToken,
-            boolean inUserOrServer,
-            boolean isExactDictMatch,
-            double oracleScore,
             Function<String, String> romajiToHiragana
     ) {
         if (isWholeToken) {
-            return inUserOrServer
-                    || hasAnyUnconvertibleAscii(lower, romajiToHiragana)
-                    || (lower.length() >= MIN_INLINE_ENGLISH_LEN && oracleScore > MIN_WHOLE_TOKEN_ORACLE_SCORE);
+            return match.inUserOrServer
+                    || hasOddRomaji(lower, romajiToHiragana)
+                    || (lower.length() >= MIN_INLINE_ENGLISH_LEN && match.oracleScore > MIN_WHOLE_TOKEN_ORACLE_SCORE);
         }
 
         // Reject open-vocab ALL-CAPS tokens (e.g. NEC, RAF, FORGED) inline when user typed lowercase
-        if (!inUserOrServer && !hasUppercase(word)
-                && isAllUppercaseAscii(canonical) && canonical.length() >= 2
+        if (!match.inUserOrServer && !hasUppercase(word)
+                && isAllUppercaseAscii(match.canonical) && match.canonical.length() >= 2
                 && !ALLOWED_MINECRAFT_ACRONYMS.contains(lower)) {
             return false;
         }
 
         int spanLen = j - i;
         if (spanLen < MIN_INLINE_ENGLISH_LEN) {
-            return isExactDictMatch && hasUppercase(word) && isValidLeftBoundary(token, i, romajiToHiragana);
+            return match.isExactDictMatch && hasUppercase(word) && isValidLeftBoundary(token, i, romajiToHiragana);
         }
 
         if (!isValidLeftBoundary(token, i, romajiToHiragana)) {
             return false;
         }
 
-        // Rule (a): strongly unconvertible romaji (internal or multi-char leftover ASCII)
-        // Examples: minecraft -> みねcらft, forge -> fおrげ, github -> ぎtふb,
-        // discord -> でぃscおrd, push -> ぷsh, build -> ぶいld, server -> せrゔぇr
-        String converted = romajiToHiragana.apply(lower);
-        if (hasStrongUnconvertibleAscii(converted)) {
+        // Shift-start uppercase or mid-token uppercase matching a known oracle/dict word
+        if (isUppercaseAscii(token.charAt(i)) && isValidRightBoundary(token, j)) {
             return true;
         }
 
-        // Rule (b): single trailing unconvertible consonant at a consonant boundary
-        // Accepts mod+wo / mod+ni / mod+de, while rejecting mod+oru (vowel) and set+tei (sokuon)
+        // Odd chunk rule: leftover ASCII (internal/multi) or unattached l/x small kana
+        String converted = romajiToHiragana.apply(lower);
+        if (hasStrongOddChunk(lower, converted, romajiToHiragana)) {
+            return true;
+        }
+
+        // Single trailing unconvertible consonant at a non-vowel, non-sokuon boundary
         if (hasSingleTrailingAscii(converted)) {
             if (j == token.length()) {
                 return true;
@@ -328,24 +578,213 @@ public final class RomajiEnglishSegmenter {
             }
         }
 
-        // Rule (c): explicit user/server dict entry of sufficient length
-        if (inUserOrServer && spanLen >= MIN_INLINE_DICT_LEN && isValidRightBoundary(token, j)) {
-            return isExactDictMatch && hasUppercase(word)
-                    || hasAnyUnconvertibleAscii(lower, romajiToHiragana)
+        // English verb + Japanese suru conjugation suffix (e.g. sharesite, makesimasu, logindekinai)
+        if (spanLen >= MIN_SURU_STEM_LEN && startsWithSuruSuffix(token, j)) {
+            return true;
+        }
+
+        // Plural -s / -es when trailing boundary is clean (e.g. modswotameru, chunksgaderu)
+        if (match.isPlural && isValidRightBoundary(token, j)) {
+            if (j == token.length()) {
+                return true;
+            }
+            char nextCh = Character.toLowerCase(token.charAt(j));
+            if (!isVowelOrY(nextCh)) {
+                return true;
+            }
+        }
+
+        // Explicit user/server dict entry of sufficient length
+        if (match.inUserOrServer && spanLen >= MIN_INLINE_DICT_LEN && isValidRightBoundary(token, j)) {
+            return (match.isExactDictMatch && hasUppercase(word))
+                    || hasOddRomaji(lower, romajiToHiragana)
                     || !isPureVowelEnding(lower);
         }
 
         return false;
     }
 
-    private static boolean hasAnyUnconvertibleAscii(String lower, Function<String, String> romajiToHiragana) {
+    private static boolean shouldAcceptUnregisteredCapitalizedSpan(
+            String token,
+            int i,
+            int j,
+            String word,
+            String lower,
+            Function<String, String> romajiToHiragana
+    ) {
+        if (!isValidLeftBoundary(token, i, romajiToHiragana) || !isValidRightBoundary(token, j)) {
+            return false;
+        }
+        // Do not swallow an adjacent uppercase start in the middle of a CamelCase chain unless it's a valid hump
+        if (j < token.length() && isLowercaseAscii(token.charAt(j - 1)) && isLowercaseAscii(token.charAt(j))) {
+            // Only cut before lowercase tail if there is a clean odd-consonant boundary
+            char lastCh = Character.toLowerCase(lower.charAt(lower.length() - 1));
+            char nextCh = Character.toLowerCase(token.charAt(j));
+            if (isVowel(lastCh) || lastCh == 'n' || isVowelOrY(nextCh)) {
+                return false;
+            }
+        }
+
+        boolean internalCamel = hasInternalCamelCase(word);
+        boolean odd = hasOddRomaji(lower, romajiToHiragana);
+
+        // At token start (auto-capitalization zone), require CamelCase or strong odd romaji
+        // so sentence-start Japanese words like "Konnichiwa" / "Arigatou" stay Japanese
+        if (i == 0) {
+            if (internalCamel) {
+                return true;
+            }
+            if (j < token.length()) {
+                return hasStrongOddChunk(lower, romajiToHiragana.apply(lower), romajiToHiragana);
+            }
+            return odd;
+        }
+
+        // Mid-token uppercase is a strong intentional English signal
+        if (internalCamel || odd) {
+            return true;
+        }
+        // Clean mid-token capitalized word ending at token end or before another uppercase hump
+        return j == token.length() || isUppercaseAscii(token.charAt(j));
+    }
+
+    /**
+     * Returns {@code true} if {@code lower} contains leftover unconvertible ASCII letters
+     * OR unattached {@code l}/{@code x}-generated small kana.
+     */
+    static boolean hasOddRomaji(String lower, Function<String, String> romajiToHiragana) {
         String converted = romajiToHiragana.apply(lower);
         for (int i = 0; i < converted.length(); i++) {
             if (isAsciiLetter(converted.charAt(i))) {
                 return true;
             }
         }
+        return hasUnattachedSmallKana(converted) || hasOddLxSequence(lower, romajiToHiragana);
+    }
+
+    private static boolean hasStrongOddChunk(
+            String lower,
+            String converted,
+            Function<String, String> romajiToHiragana
+    ) {
+        if (hasStrongUnconvertibleAscii(converted)) {
+            return true;
+        }
+        return hasUnattachedSmallKana(converted) || hasOddLxSequence(lower, romajiToHiragana);
+    }
+
+    private static boolean hasUnattachedSmallKana(String hira) {
+        for (int i = 0; i < hira.length(); i++) {
+            char ch = hira.charAt(i);
+            if (!isSmallKana(ch)) {
+                continue;
+            }
+            char prev = i > 0 ? hira.charAt(i - 1) : 0;
+            if (!isValidSmallKanaBase(prev, ch)) {
+                return true;
+            }
+        }
         return false;
+    }
+
+    /**
+     * Detects standalone {@code l}/{@code x} small-kana romaji chunks directly on the ASCII
+     * input so detection works even when {@code romajiToHiragana} uses a minimal table that
+     * does not map {@code l}/{@code x} prefixes to small kana.
+     */
+    private static boolean hasOddLxSequence(String lower, Function<String, String> romajiToHiragana) {
+        int len = lower.length();
+        for (int i = 0; i < len - 1; i++) {
+            char c = lower.charAt(i);
+            if (c != 'l' && c != 'x') {
+                continue;
+            }
+            char smallKana = matchLxSmallKana(lower, i + 1);
+            if (smallKana == 0) {
+                continue;
+            }
+            if (i == 0) {
+                return true;
+            }
+            String prevHira = romajiToHiragana.apply(lower.substring(0, i));
+            char prev = prevHira.isEmpty() ? 0 : prevHira.charAt(prevHira.length() - 1);
+            if (!isValidSmallKanaBase(prev, smallKana)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static char matchLxSmallKana(String s, int idx) {
+        char next = s.charAt(idx);
+        if (next == 'a') {
+            return 'ぁ';
+        }
+        if (next == 'i') {
+            return 'ぃ';
+        }
+        if (next == 'u') {
+            return 'ぅ';
+        }
+        if (next == 'e') {
+            return 'ぇ';
+        }
+        if (next == 'o') {
+            return 'ぉ';
+        }
+        if (idx + 1 < s.length()) {
+            char next2 = s.charAt(idx + 1);
+            if (next == 'y') {
+                if (next2 == 'a') {
+                    return 'ゃ';
+                }
+                if (next2 == 'u') {
+                    return 'ゅ';
+                }
+                if (next2 == 'o') {
+                    return 'ょ';
+                }
+            } else if (next == 'w' && next2 == 'a') {
+                return 'ゎ';
+            }
+        }
+        return 0;
+    }
+
+    private static boolean isSmallKana(char ch) {
+        return switch (ch) {
+            case 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ゃ', 'ゅ', 'ょ', 'ゎ' -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isValidSmallKanaBase(char prev, char smallKana) {
+        if (prev == 0) {
+            return false;
+        }
+        if (prev == 'ー') {
+            return true;
+        }
+        return switch (smallKana) {
+            case 'ぁ' -> prev == 'あ' || isCommonSmallVowelBase(prev);
+            case 'ぃ' -> prev == 'い' || isCommonSmallVowelBase(prev);
+            case 'ぅ' -> prev == 'う' || isCommonSmallVowelBase(prev);
+            case 'ぇ' -> prev == 'え' || isCommonSmallVowelBase(prev);
+            case 'ぉ' -> prev == 'お' || isCommonSmallVowelBase(prev);
+            case 'ゃ', 'ゅ', 'ょ' -> switch (prev) {
+                case 'き', 'ぎ', 'し', 'じ', 'ち', 'ぢ', 'に', 'ひ', 'び', 'ぴ', 'み', 'り', 'て', 'で', 'ふ', 'ゔ' -> true;
+                default -> false;
+            };
+            case 'ゎ' -> prev == 'く' || prev == 'ぐ';
+            default -> false;
+        };
+    }
+
+    private static boolean isCommonSmallVowelBase(char prev) {
+        return switch (prev) {
+            case 'て', 'で', 'ふ', 'う', 'ゔ', 'す', 'ず', 'つ', 'ち', 'し', 'じ', 'く', 'ぐ', 'と', 'ど' -> true;
+            default -> false;
+        };
     }
 
     private static boolean hasStrongUnconvertibleAscii(String converted) {
@@ -375,6 +814,239 @@ public final class RomajiEnglishSegmenter {
             }
         }
         return true;
+    }
+
+    private static boolean startsWithSuruSuffix(String token, int j) {
+        int remaining = token.length() - j;
+        for (String suffix : SURU_SUFFIXES) {
+            if (remaining >= suffix.length() && token.regionMatches(true, j, suffix, 0, suffix.length())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isLaughter(String lower) {
+        if (lower.isEmpty()) {
+            return false;
+        }
+        boolean allW = true;
+        for (int i = 0; i < lower.length(); i++) {
+            if (lower.charAt(i) != 'w') {
+                allW = false;
+                break;
+            }
+        }
+        if (allW) {
+            return true;
+        }
+        if (lower.length() >= 4) {
+            int start = lower.charAt(0) == 'a' ? 1 : 0;
+            boolean ok = true;
+            int count = 0;
+            for (int i = start; i < lower.length(); i++) {
+                char expected = ((i - start) % 2 == 0) ? 'h' : 'a';
+                if (lower.charAt(i) != expected) {
+                    ok = false;
+                    break;
+                }
+                count++;
+            }
+            return ok && count >= 4;
+        }
+        return false;
+    }
+
+    private static String preserveShiftCasing(String word, String canonical, boolean inUserOrServer) {
+        if (!inUserOrServer && isShiftCapitalized(word) && isAllLowercaseAscii(canonical)) {
+            return Character.toUpperCase(canonical.charAt(0)) + canonical.substring(1);
+        }
+        return canonical;
+    }
+
+    private static boolean isShiftCapitalized(String word) {
+        if (word.length() < 2 || !isUppercaseAscii(word.charAt(0))) {
+            return false;
+        }
+        for (int i = 1; i < word.length(); i++) {
+            if (!isLowercaseAscii(word.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasInternalCamelCase(String word) {
+        boolean seenLower = false;
+        for (int i = 1; i < word.length(); i++) {
+            char c = word.charAt(i);
+            if (isLowercaseAscii(c)) {
+                seenLower = true;
+            } else if (isUppercaseAscii(c) && seenLower) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasUppercaseInside(String token, int fromInclusive, int toExclusive) {
+        for (int k = fromInclusive; k < toExclusive; k++) {
+            if (isUppercaseAscii(token.charAt(k))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int matchUrlEnd(String input, int i) {
+        if (!startsWithIgnoreCase(input, i, "https://")
+                && !startsWithIgnoreCase(input, i, "http://")
+                && !startsWithIgnoreCase(input, i, "www.")) {
+            return i;
+        }
+        int end = i;
+        int len = input.length();
+        while (end < len && !Character.isWhitespace(input.charAt(end))) {
+            end++;
+        }
+        return end;
+    }
+
+    private static int matchMentionEnd(String input, int i) {
+        if (input.charAt(i) != '@') {
+            return i;
+        }
+        if (i > 0 && isAsciiAlnumOrUnderscore(input.charAt(i - 1))) {
+            return i;
+        }
+        int end = i + 1;
+        int len = input.length();
+        while (end < len && isAsciiAlnumOrUnderscore(input.charAt(end))) {
+            end++;
+        }
+        return (end - (i + 1) >= 2) ? end : i;
+    }
+
+    private static int matchVersionEnd(String input, int i) {
+        int len = input.length();
+        char c = input.charAt(i);
+        int pos = i;
+        if (c == 'v' || c == 'V') {
+            if (i > 0 && isAsciiAlnumOrUnderscore(input.charAt(i - 1))) {
+                return i;
+            }
+            pos++;
+            if (pos >= len || !isAsciiDigit(input.charAt(pos))) {
+                return i;
+            }
+        } else if (isAsciiDigit(c)) {
+            if (i > 0 && (isAsciiAlnumOrUnderscore(input.charAt(i - 1)) || input.charAt(i - 1) == '.')) {
+                return i;
+            }
+        } else {
+            return i;
+        }
+
+        // Major digits
+        while (pos < len && isAsciiDigit(input.charAt(pos))) {
+            pos++;
+        }
+        // Required .minor
+        if (pos + 1 >= len || input.charAt(pos) != '.' || !isAsciiDigit(input.charAt(pos + 1))) {
+            return i;
+        }
+        pos++;
+        while (pos < len && isAsciiDigit(input.charAt(pos))) {
+            pos++;
+        }
+        // Optional .patch
+        if (pos + 1 < len && input.charAt(pos) == '.' && isAsciiDigit(input.charAt(pos + 1))) {
+            pos++;
+            while (pos < len && isAsciiDigit(input.charAt(pos))) {
+                pos++;
+            }
+        }
+        // Optional -prerelease
+        if (pos + 1 < len && input.charAt(pos) == '-' && isVersionPreReleaseChar(input.charAt(pos + 1))) {
+            pos++;
+            while (pos < len && isVersionPreReleaseChar(input.charAt(pos))) {
+                pos++;
+            }
+            while (pos > i && input.charAt(pos - 1) == '.') {
+                pos--;
+            }
+        }
+        return pos;
+    }
+
+    private static int matchFilenameOrDomainEnd(String input, int i) {
+        char c = input.charAt(i);
+        if (!isFilenameBodyChar(c)) {
+            return i;
+        }
+        if (i > 0 && isAsciiAlnumOrUnderscore(input.charAt(i - 1))) {
+            return i;
+        }
+        int len = input.length();
+        int end = i;
+        int lastValidEnd = i;
+        while (end < len) {
+            int labelStart = end;
+            while (end < len && isFilenameBodyChar(input.charAt(end))) {
+                end++;
+            }
+            if (end == labelStart) {
+                break;
+            }
+            if (end < len && input.charAt(end) == '.') {
+                int extStart = end + 1;
+                int extEnd = extStart;
+                while (extEnd < len && isAsciiAlnum(input.charAt(extEnd))) {
+                    extEnd++;
+                }
+                if (extEnd > extStart) {
+                    String ext = input.substring(extStart, extEnd).toLowerCase(Locale.ROOT);
+                    boolean cleanTail = extEnd == len || !isAsciiAlnum(input.charAt(extEnd));
+                    if (cleanTail && PROTECTED_EXTENSIONS.contains(ext)) {
+                        lastValidEnd = extEnd;
+                    }
+                    end = extStart;
+                    continue;
+                }
+            }
+            break;
+        }
+        return lastValidEnd;
+    }
+
+    private static int matchSnakeCaseEnd(String input, int i) {
+        if (!isAsciiLetter(input.charAt(i))) {
+            return i;
+        }
+        if (i > 0 && isAsciiAlnumOrUnderscore(input.charAt(i - 1))) {
+            return i;
+        }
+        int len = input.length();
+        int pos = i + 1;
+        while (pos < len && isAsciiAlnum(input.charAt(pos))) {
+            pos++;
+        }
+        if (pos >= len || input.charAt(pos) != '_') {
+            return i;
+        }
+        int afterUnderscore = pos + 1;
+        if (afterUnderscore >= len || !isAsciiAlnumOrUnderscore(input.charAt(afterUnderscore))) {
+            return i;
+        }
+        pos = afterUnderscore;
+        while (pos < len && isAsciiAlnumOrUnderscore(input.charAt(pos))) {
+            pos++;
+        }
+        return pos;
+    }
+
+    private static boolean startsWithIgnoreCase(String input, int offset, String prefix) {
+        return input.regionMatches(true, offset, prefix, 0, prefix.length());
     }
 
     private static boolean isValidLeftBoundary(
@@ -419,7 +1091,16 @@ public final class RomajiEnglishSegmenter {
         if (prev == 'n' && isVowelOrY(next)) {
             return false;
         }
-        return !isSokuonBoundary(prev, next);
+        if (isSokuonBoundary(prev, next)) {
+            return false;
+        }
+        if ((prev == 't' && next == 's')
+                || (prev == 's' && next == 'h')
+                || (prev == 'c' && next == 'h')
+                || (prev == 't' && next == 'c')) {
+            return false;
+        }
+        return !(next == 'y' && isYoonConsonant(prev));
     }
 
     private static boolean isSokuonBoundary(char last, char next) {
@@ -448,7 +1129,35 @@ public final class RomajiEnglishSegmenter {
     }
 
     private static boolean isAsciiLetter(char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        return isLowercaseAscii(c) || isUppercaseAscii(c);
+    }
+
+    private static boolean isLowercaseAscii(char c) {
+        return c >= 'a' && c <= 'z';
+    }
+
+    private static boolean isUppercaseAscii(char c) {
+        return c >= 'A' && c <= 'Z';
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    private static boolean isAsciiAlnum(char c) {
+        return isAsciiLetter(c) || isAsciiDigit(c);
+    }
+
+    private static boolean isAsciiAlnumOrUnderscore(char c) {
+        return isAsciiAlnum(c) || c == '_';
+    }
+
+    private static boolean isFilenameBodyChar(char c) {
+        return isAsciiAlnumOrUnderscore(c) || c == '-';
+    }
+
+    private static boolean isVersionPreReleaseChar(char c) {
+        return isAsciiAlnum(c) || c == '.';
     }
 
     private static boolean isAllAsciiLetters(String s) {
@@ -465,8 +1174,7 @@ public final class RomajiEnglishSegmenter {
 
     private static boolean hasUppercase(String s) {
         for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c >= 'A' && c <= 'Z') {
+            if (isUppercaseAscii(s.charAt(i))) {
                 return true;
             }
         }
@@ -478,26 +1186,59 @@ public final class RomajiEnglishSegmenter {
             return false;
         }
         for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c < 'A' || c > 'Z') {
+            if (!isUppercaseAscii(s.charAt(i))) {
                 return false;
             }
         }
         return true;
     }
 
-    private static void appendSegment(List<Segment> out, boolean isEnglish, String text) {
+    private static boolean isAllLowercaseAscii(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!isLowercaseAscii(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void appendSegment(
+            List<Segment> out,
+            boolean isEnglish,
+            String text,
+            boolean mergeCamelCase
+    ) {
         if (text.isEmpty()) {
             return;
         }
-        if (!isEnglish && !out.isEmpty()) {
+        if (!out.isEmpty()) {
             Segment last = out.get(out.size() - 1);
-            if (!last.isEnglish()) {
+            if (!isEnglish && !last.isEnglish()) {
                 out.set(out.size() - 1, new Segment(false, last.text() + text));
+                return;
+            }
+            if (mergeCamelCase && isEnglish && last.isEnglish()
+                    && isUppercaseAscii(text.charAt(0))
+                    && isAllAsciiLetters(last.text())
+                    && isAllAsciiLetters(text)) {
+                out.set(out.size() - 1, new Segment(true, last.text() + text));
                 return;
             }
         }
         out.add(new Segment(isEnglish, text));
+    }
+
+    private record CandidateMatch(
+            String canonical,
+            boolean inUserOrServer,
+            boolean isExactDictMatch,
+            boolean inDefaultOracle,
+            double oracleScore,
+            boolean isPlural
+    ) {
     }
 
     private static final class DictOverlay {
@@ -522,7 +1263,6 @@ public final class RomajiEnglishSegmenter {
             Map<String, String> exact = new HashMap<>();
             Map<String, String> ci = new HashMap<>();
             int maxLen = 0;
-            // Insert serverDict first so userDict takes precedence on key collisions
             if (!emptyServer) {
                 maxLen = ingest(serverDict, exact, ci, maxLen);
             }

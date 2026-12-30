@@ -21,6 +21,13 @@ public interface ConversionEngine extends AutoCloseable {
         return Optional.empty();
     }
 
+    /**
+     * Optional Japanese reading oracle backed by the engine's loaded dictionary (if available).
+     */
+    default Optional<JapaneseWordOracle> japaneseWordOracle() {
+        return Optional.empty();
+    }
+
     @Override
     void close();
 }

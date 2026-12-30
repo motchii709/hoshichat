@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -264,6 +265,173 @@ class RomajiEnglishSegmenterTest {
         );
     }
 
+    @Test
+    void detectsOddSmallKanaChunksFromLAndX() {
+        assertEquals(
+                List.of(new Segment(true, "login"), new Segment(false, "dekinai")),
+                segment("logindekinai")
+        );
+        assertEquals(
+                List.of(new Segment(true, "lava"), new Segment(false, "niotita")),
+                segment("lavaniotita")
+        );
+        assertEquals(
+                List.of(new Segment(true, "Linux"), new Segment(false, "deugoku")),
+                segment("linuxdeugoku")
+        );
+        assertEquals(
+                List.of(new Segment(true, "block"), new Segment(false, "wooku")),
+                segment("blockwooku")
+        );
+        assertTrue(RomajiEnglishSegmenter.hasOddRomaji("login", RomajiEnglishSegmenterTest::romajiToHiragana));
+        assertTrue(RomajiEnglishSegmenter.hasOddRomaji("lava", RomajiEnglishSegmenterTest::romajiToHiragana));
+        assertTrue(RomajiEnglishSegmenter.hasOddRomaji("loop", RomajiEnglishSegmenterTest::romajiToHiragana));
+        assertTrue(RomajiEnglishSegmenter.hasOddRomaji("local", RomajiEnglishSegmenterTest::romajiToHiragana));
+        // Valid attached small-kana romaji (te + xi = てぃ, de + li = でぃ) must NOT be flagged
+        assertFalse(RomajiEnglishSegmenter.hasOddRomaji("texi", RomajiEnglishSegmenterTest::romajiToHiragana));
+        assertFalse(RomajiEnglishSegmenter.hasOddRomaji("deli", RomajiEnglishSegmenterTest::romajiToHiragana));
+    }
+
+    @Test
+    void handlesShiftCapitalizationAndCamelCaseWithoutBreakingAutoCapJapanese() {
+        assertEquals(
+                List.of(new Segment(true, "Google"), new Segment(false, "hakensaku")),
+                segment("Googlehakensaku")
+        );
+        assertEquals(
+                List.of(new Segment(true, "CreateMod"), new Segment(false, "tsukau")),
+                segment("CreateModtsukau")
+        );
+        assertEquals(
+                List.of(
+                        new Segment(false, "kyouha"),
+                        new Segment(true, "GitHub"),
+                        new Segment(false, "de")
+                ),
+                segment("kyouhaGitHubde")
+        );
+        assertEquals(List.of(new Segment(false, "Konnichiwa")), segment("Konnichiwa"));
+        assertEquals(List.of(new Segment(false, "Arigatou")), segment("Arigatou"));
+        assertEquals(List.of(new Segment(false, "Kyouhaiitenkidesune")), segment("Kyouhaiitenkidesune"));
+    }
+
+    @Test
+    void handlesSuruConjugationsPluralsAndLaughterGuard() {
+        assertEquals(
+                List.of(new Segment(true, "share"), new Segment(false, "site")),
+                segment("sharesite")
+        );
+        assertEquals(
+                List.of(new Segment(true, "push"), new Segment(false, "sita")),
+                segment("pushsita")
+        );
+        assertEquals(
+                List.of(new Segment(true, "make"), new Segment(false, "simasu")),
+                segment("makesimasu")
+        );
+        assertEquals(
+                List.of(new Segment(true, "Mods"), new Segment(false, "wotameru")),
+                segment("modswotameru")
+        );
+        // Plural derived dynamically from singular-only oracle
+        EnglishWordOracle singularOnly = new EnglishWordOracle() {
+            @Override
+            public Optional<String> lookupCanonical(String lowerWord) {
+                return "chunk".equals(lowerWord) ? Optional.of("chunk") : Optional.empty();
+            }
+
+            @Override
+            public double englishVsJapaneseScore(String lowerWord) {
+                return "chunk".equals(lowerWord) ? 0.8 : 0.0;
+            }
+        };
+        assertEquals(
+                List.of(new Segment(true, "chunks"), new Segment(false, "ga")),
+                RomajiEnglishSegmenter.segment("chunksga", Map.of(), Map.of(), singularOnly, RomajiEnglishSegmenterTest::romajiToHiragana)
+        );
+        // Laughter guard
+        assertEquals(List.of(new Segment(false, "wwww")), segment("wwww"));
+        assertEquals(List.of(new Segment(false, "www")), segment("www"));
+        assertEquals(List.of(new Segment(false, "hahaha")), segment("hahaha"));
+    }
+
+    @Test
+    void protectsUrlsFilenamesVersionsMentionsSnakeCaseAndBackticks() {
+        assertEquals(
+                List.of(
+                        new Segment(true, "https://github.com/motchii709/hoshichat"),
+                        new Segment(false, " womite")
+                ),
+                segment("https://github.com/motchii709/hoshichat womite")
+        );
+        assertEquals(
+                List.of(
+                        new Segment(true, "config.toml"),
+                        new Segment(false, " no "),
+                        new Segment(true, "v1.20.1"),
+                        new Segment(false, " de "),
+                        new Segment(true, "@motchii709"),
+                        new Segment(false, " ga "),
+                        new Segment(true, "server_dictionary"),
+                        new Segment(false, " wo miru")
+                ),
+                segment("config.toml no v1.20.1 de @motchii709 ga server_dictionary wo miru")
+        );
+        assertEquals(
+                List.of(
+                        new Segment(true, "xyzzy"),
+                        new Segment(false, " wotsukau")
+                ),
+                segment("`xyzzy` wotsukau")
+        );
+    }
+
+    @Test
+    void supportsFromModNamesOracleAndJapaneseWordOracleViterbi() {
+        EnglishWordOracle modOracle = EnglishWordOracle.fromModNames(List.of(
+                "Mekanism",
+                "Botania",
+                "GregTech",
+                "Applied Energistics 2",
+                "Ars Nouveau",
+                "mitsume",
+                "better",
+                "core"
+        ));
+        assertEquals(Optional.of("Mekanism"), modOracle.lookupCanonical("mekanism"));
+        assertEquals(Optional.of("Botania"), modOracle.lookupCanonical("botania"));
+        assertEquals(Optional.of("GregTech"), modOracle.lookupCanonical("gregtech"));
+        assertEquals(Optional.of("AppliedEnergistics"), modOracle.lookupCanonical("appliedenergistics"));
+        assertEquals(Optional.of("ArsNouveau"), modOracle.lookupCanonical("arsnouveau"));
+        assertTrue(modOracle.lookupCanonical("mitsume").isEmpty());
+        assertTrue(modOracle.lookupCanonical("better").isEmpty());
+        assertTrue(modOracle.lookupCanonical("core").isEmpty());
+        assertTrue(modOracle.englishVsJapaneseScore("mekanism") > 0.5);
+
+        assertEquals(
+                List.of(new Segment(true, "Mekanism"), new Segment(false, "nohatsudennki")),
+                RomajiEnglishSegmenter.segment(
+                        "mekanismnohatsudennki",
+                        Map.of(),
+                        Map.of(),
+                        modOracle,
+                        RomajiEnglishSegmenterTest::romajiToHiragana
+                )
+        );
+
+        // External JapaneseWordOracle keeps valid Japanese words intact in Viterbi lattice
+        JapaneseWordOracle jpOracle = reading -> Set.of("もどる", "せってい", "は", "たのしい").contains(reading);
+        assertEquals(
+                List.of(new Segment(false, "modoru")),
+                RomajiEnglishSegmenter.segment("modoru", Map.of(), Map.of(), ORACLE, jpOracle, RomajiEnglishSegmenterTest::romajiToHiragana)
+        );
+        assertEquals(
+                List.of(new Segment(true, "Minecraft"), new Segment(false, "hatanosii")),
+                RomajiEnglishSegmenter.segment("minecrafthatanosii", Map.of(), Map.of(), ORACLE, jpOracle, RomajiEnglishSegmenterTest::romajiToHiragana)
+        );
+        assertFalse(JapaneseWordOracle.empty().containsReading("もどる"));
+    }
+
     private static List<Segment> segment(String input) {
         return RomajiEnglishSegmenter.segment(
                 input,
@@ -383,6 +551,12 @@ class RomajiEnglishSegmenterTest {
         // P
         m.put("pa", "ぱ"); m.put("pi", "ぴ"); m.put("pu", "ぷ"); m.put("pe", "ぺ"); m.put("po", "ぽ");
         m.put("pya", "ぴゃ"); m.put("pyu", "ぴゅ"); m.put("pyo", "ぴょ");
+        // Small kana (l/x prefixes, matching tsuki-chat romaji_to_hiragana.txt)
+        m.put("la", "ぁ"); m.put("li", "ぃ"); m.put("lu", "ぅ"); m.put("le", "ぇ"); m.put("lo", "ぉ");
+        m.put("xa", "ぁ"); m.put("xi", "ぃ"); m.put("xu", "ぅ"); m.put("xe", "ぇ"); m.put("xo", "ぉ");
+        m.put("lya", "ゃ"); m.put("lyu", "ゅ"); m.put("lyo", "ょ");
+        m.put("xya", "ゃ"); m.put("xyu", "ゅ"); m.put("xyo", "ょ");
+        m.put("lwa", "ゎ"); m.put("xwa", "ゎ");
         return m;
     }
 }
