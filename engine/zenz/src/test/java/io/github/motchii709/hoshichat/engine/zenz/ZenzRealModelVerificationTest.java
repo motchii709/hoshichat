@@ -105,16 +105,35 @@ class ZenzRealModelVerificationTest {
             }
             System.out.printf("[zenz-real] Average warm latency: %.1f ms%n", (double) warmSum / CASES.size());
 
-            // English-mixed romaji segmentation verification.
-            verifyMixedRomaji(engine, "minecrafthatanosii", List.of("Minecraft", "楽しい"));
-            verifyMixedRomaji(engine, "forgedemodwoireru", List.of("Forge", "Mod"));
+            // English-mixed romaji segmentation verification (IME-grade cases).
+            EnglishWordOracle baseOracle = EnglishWordOracle.defaultMinecraftOracle();
+            verifyMixedRomaji(engine, baseOracle, "minecrafthatanosii", List.of("Minecraft", "楽しい"), List.of());
+            verifyMixedRomaji(engine, baseOracle, "forgedemodwoireru", List.of("Forge", "Mod"), List.of());
+            verifyMixedRomaji(engine, baseOracle, "logindekinai", List.of("login", "できない"), List.of());
+            verifyMixedRomaji(engine, baseOracle, "linuxdeugoku", List.of("Linux", "動く"), List.of());
+            verifyMixedRomaji(engine, baseOracle, "sharesite", List.of("share", "して"), List.of());
+            verifyMixedRomaji(engine, baseOracle, "Googlehakensaku", List.of("Google", "検索"), List.of());
+            verifyMixedRomaji(
+                    engine,
+                    baseOracle,
+                    "https://github.com/motchii709/hoshichat womite",
+                    List.of("https://github.com/motchii709/hoshichat"),
+                    List.of("見て", "みて")
+            );
+            EnglishWordOracle modOracle = EnglishWordOracle.composite(
+                    baseOracle,
+                    EnglishWordOracle.fromModNames(List.of("Mekanism", "Botania", "GregTech"))
+            );
+            verifyMixedRomaji(engine, modOracle, "mekanismnohatsudennki", List.of("Mekanism"), List.of());
         }
     }
 
     private static void verifyMixedRomaji(
             ZenzConversionEngine engine,
+            EnglishWordOracle oracle,
             String rawRomaji,
-            List<String> expectedSubstrings
+            List<String> expectedAll,
+            List<String> expectedAny
     ) {
         AtomicBoolean anyFallback = new AtomicBoolean(false);
         long startNanos = System.nanoTime();
@@ -123,7 +142,7 @@ class ZenzRealModelVerificationTest {
                 "",
                 Map.of(),
                 Map.of(),
-                EnglishWordOracle.defaultMinecraftOracle(),
+                oracle,
                 ZenzRealModelVerificationTest::simpleRomajiToHiragana,
                 (hira, ctx) -> {
                     ConversionResult res = engine.convert(requestOf(hira, ctx));
@@ -143,10 +162,23 @@ class ZenzRealModelVerificationTest {
         );
         assertFalse(anyFallback.get(), "Expected real inference for mixed romaji: " + rawRomaji);
         assertFalse(output.isBlank(), "Expected non-empty output for mixed romaji: " + rawRomaji);
-        for (String expected : expectedSubstrings) {
+        for (String expected : expectedAll) {
             assertTrue(
                     output.contains(expected),
                     "Expected '" + output + "' (from '" + rawRomaji + "') to contain '" + expected + "'"
+            );
+        }
+        if (!expectedAny.isEmpty()) {
+            boolean matchedAny = false;
+            for (String candidate : expectedAny) {
+                if (output.contains(candidate)) {
+                    matchedAny = true;
+                    break;
+                }
+            }
+            assertTrue(
+                    matchedAny,
+                    "Expected '" + output + "' (from '" + rawRomaji + "') to contain one of " + expectedAny
             );
         }
     }

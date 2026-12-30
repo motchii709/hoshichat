@@ -8,12 +8,16 @@ import io.github.motchii709.hoshichat.event.ServerChat;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.server.ServerStartingEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
+
+import java.util.ArrayList;
+import java.util.List;
 
 @Mod(Constants.MODID)
 public class ModMain {
@@ -37,6 +41,16 @@ public class ModMain {
     }
 
     private static void onServerStarting(final ServerStartingEvent event) {
+        if (CommonConfigs.autoRegisterLoadedMods.get() && ModList.get() != null) {
+            List<String> modNames = new ArrayList<>();
+            for (var info : ModList.get().getMods()) {
+                modNames.add(info.getDisplayName());
+                modNames.add(info.getModId());
+            }
+            HoshiChatEngineService.get().setLoadedModNames(modNames);
+        } else {
+            HoshiChatEngineService.get().setLoadedModNames(List.of());
+        }
         HoshiChatEngineService.get().start();
     }
 

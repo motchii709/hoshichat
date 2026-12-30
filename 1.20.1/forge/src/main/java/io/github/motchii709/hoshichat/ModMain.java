@@ -18,6 +18,9 @@ import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 import net.minecraftforge.fml.loading.FMLPaths;
 
+import java.util.ArrayList;
+import java.util.List;
+
 // The value here should match an entry in the META-INF/mods.toml file
 @Mod(ModMain.MODID)
 public class ModMain {
@@ -65,6 +68,16 @@ public class ModMain {
     }
 
     private static void onServerStarting(final ServerStartingEvent event) {
+        if (CommonConfigs.autoRegisterLoadedMods.get() && ModList.get() != null) {
+            List<String> modNames = new ArrayList<>();
+            for (var info : ModList.get().getMods()) {
+                modNames.add(info.getDisplayName());
+                modNames.add(info.getModId());
+            }
+            HoshiChatEngineService.get().setLoadedModNames(modNames);
+        } else {
+            HoshiChatEngineService.get().setLoadedModNames(List.of());
+        }
         HoshiChatEngineService.get().start();
     }
 

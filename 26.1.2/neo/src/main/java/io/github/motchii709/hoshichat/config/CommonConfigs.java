@@ -200,6 +200,9 @@ public class CommonConfigs {
     public static final ModConfigSpec.BooleanValue neuralFallbackToGoogle = builder
             .comment("ニューラルエンジンが利用不可またはタイムアウト時に Google CGI API へフォールバックするかどうか。")
             .define("neural_fallback_to_google", true);
+    public static final ModConfigSpec.BooleanValue autoRegisterLoadedMods = builder
+            .comment("ModList にロードされている Mod 名・Mod ID を英語混在ローマ字セグメンテーションの辞書に自動登録するかどうか。")
+            .define("auto_register_loaded_mods", true);
 
     public static final ModConfigSpec COMMON_SPEC = builder.build();
 }

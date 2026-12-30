@@ -9,6 +9,7 @@ import io.github.motchii709.hoshichat.engine.api.EngineOptions;
 import io.github.motchii709.hoshichat.engine.api.EngineProvider;
 import io.github.motchii709.hoshichat.engine.api.EnglishWordOracle;
 import io.github.motchii709.hoshichat.engine.api.GoogleConversionEngine;
+import io.github.motchii709.hoshichat.engine.api.JapaneseWordOracle;
 import io.github.motchii709.hoshichat.engine.api.ModelDownloader;
 import io.github.motchii709.hoshichat.engine.api.ModelRegistry;
 import io.github.motchii709.hoshichat.engine.api.ModelSpec;
@@ -19,6 +20,7 @@ import io.github.motchii709.hoshichat.engine.zenz.ZenzEngineProvider;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -58,6 +60,7 @@ public final class HoshiChatEngineService {
     private final Object lifecycleLock = new Object();
     private volatile Supplier<EngineSettings> settingsSupplier;
     private volatile EngineSettings currentSettings;
+    private volatile EnglishWordOracle loadedModOracle;
     private volatile EngineManager manager;
     private volatile ExecutorService downloadExecutor;
     private final ModelDownloader downloader = new ModelDownloader();
@@ -186,11 +189,29 @@ public final class HoshiChatEngineService {
         }
     }
 
+    public void setLoadedModNames(Collection<String> modNames) {
+        if (modNames == null || modNames.isEmpty()) {
+            this.loadedModOracle = null;
+            return;
+        }
+        this.loadedModOracle = EnglishWordOracle.fromModNames(modNames);
+    }
+
     public EnglishWordOracle resolveEnglishOracle() {
         EngineManager activeManager = manager;
         ConversionEngine active = activeManager != null ? activeManager.activeEngine() : null;
         EnglishWordOracle engineOracle = active != null ? active.englishWordOracle().orElse(null) : null;
-        return EnglishWordOracle.composite(EnglishWordOracle.defaultMinecraftOracle(), engineOracle);
+        return EnglishWordOracle.composite(
+                EnglishWordOracle.defaultMinecraftOracle(),
+                loadedModOracle,
+                engineOracle
+        );
+    }
+
+    public JapaneseWordOracle resolveJapaneseOracle() {
+        EngineManager activeManager = manager;
+        ConversionEngine active = activeManager != null ? activeManager.activeEngine() : null;
+        return active != null ? active.japaneseWordOracle().orElse(null) : null;
     }
 
     public String convertRomajiSegmented(
@@ -205,12 +226,14 @@ public final class HoshiChatEngineService {
         }
         ensureStarted();
         EnglishWordOracle oracle = resolveEnglishOracle();
+        JapaneseWordOracle jaOracle = resolveJapaneseOracle();
         return RomajiEnglishSegmenter.convertSegmented(
                 rawInput,
                 "",
                 userDict,
                 serverDict,
                 oracle,
+                jaOracle,
                 romajiToHiragana,
                 hiraganaConverter
         );
@@ -222,8 +245,9 @@ public final class HoshiChatEngineService {
         CompletableFuture.runAsync(() -> {
             try {
                 EnglishWordOracle oracle = resolveEnglishOracle();
+                JapaneseWordOracle jaOracle = resolveJapaneseOracle();
                 List<RomajiEnglishSegmenter.Segment> segments = RomajiEnglishSegmenter.segment(
-                        romaji, Map.of(), Map.of(), oracle, romajiToHiragana);
+                        romaji, Map.of(), Map.of(), oracle, jaOracle, romajiToHiragana);
                 StringBuilder segDesc = new StringBuilder();
                 for (int i = 0; i < segments.size(); i++) {
                     if (i > 0) segDesc.append(" + ");
@@ -243,6 +267,7 @@ public final class HoshiChatEngineService {
                         Map.of(),
                         Map.of(),
                         oracle,
+                        jaOracle,
                         romajiToHiragana,
                         (hira, ctx) -> {
                             ConversionRequest request = new ConversionRequest(
