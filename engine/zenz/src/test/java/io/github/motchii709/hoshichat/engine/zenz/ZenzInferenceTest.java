@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import io.github.motchii709.hoshichat.engine.api.ConversionRequest;
 import io.github.motchii709.hoshichat.engine.api.ConversionResult;
 import io.github.motchii709.hoshichat.engine.safetensors.HalfFloat;
+import io.github.motchii709.hoshichat.engine.safetensors.Q8Matrix;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -109,8 +110,9 @@ class ZenzInferenceTest {
         try (ZenzModelBundle bundle = ZenzModelBundle.open(modelDir)) {
             ZenzWeights weights = ZenzWeights.load(bundle);
             // Make tokens 42 and 95 share the exact same embedding so only layer 1 Engram can distinguish them.
-            float[] embed = weights.embedTokens();
+            float[] embed = dequantizeAllRows(weights.embedTokens());
             System.arraycopy(embed, 42 * HIDDEN_SIZE, embed, 95 * HIDDEN_SIZE, HIDDEN_SIZE);
+            weights.setEmbedTokens(Q8Matrix.quantizeFromFloat(embed, VOCAB_SIZE, HIDDEN_SIZE));
 
             int[] seqA = {40, 41, 42, ID_EE, ID_B8, ID_81, 80};
             int[] seqB = {40, 41, 95, ID_EE, ID_B8, ID_81, 80};
@@ -121,8 +123,9 @@ class ZenzInferenceTest {
             assertFalse(Arrays.equals(slotsA, slotsB), "Expected Engram slots at t=6 to skip U+EE01");
 
             // With Engram value zeroed, identical embeddings must produce identical logits.
-            float[] savedEngramValue = weights.engramValue().clone();
-            Arrays.fill(weights.engramValue(), 0.0f);
+            Q8Matrix savedEngramValue = weights.engramValue();
+            int memDim = weights.engramMemDim();
+            weights.setEngramValue(Q8Matrix.quantizeFromFloat(new float[HIDDEN_SIZE * memDim], HIDDEN_SIZE, memDim));
             ZenzForward forward = new ZenzForward(weights, bundle.engramHash());
             float[] baseA = forward.forwardFullNoCache(seqA);
             float[] baseB = forward.forwardFullNoCache(seqB);
@@ -133,7 +136,7 @@ class ZenzInferenceTest {
             assertEquals(0.0f, baseDiff, 0.0f, "With Engram zeroed, identical embeddings must give identical logits");
 
             // With Engram restored, token ID change before U+EE01 must propagate through layer 1 to final logits.
-            System.arraycopy(savedEngramValue, 0, weights.engramValue(), 0, savedEngramValue.length);
+            weights.setEngramValue(savedEngramValue);
             float[] logitsA = forward.forwardFullNoCache(seqA);
             float[] logitsB = forward.forwardFullNoCache(seqB);
 
@@ -162,7 +165,6 @@ class ZenzInferenceTest {
             Arrays.fill(moeLayer.ffnRouter.bias, 0.0f);
 
             // Input residual = all 1s -> post_attention_layernorm(mean) = all 1s.
-            Arrays.fill(weights.embedTokens(), 1.0f);
             Arrays.fill(weights.finalNorm(), 1.0f);
 
             // Route to chosenExpert with router logit = 2.0 vs others = 0.0.
@@ -174,27 +176,39 @@ class ZenzInferenceTest {
             }
 
             // All experts output 0 except chosenExpert, which produces a positive SwiGLU contribution.
+            Q8Matrix zeroGateUp = Q8Matrix.quantizeFromFloat(
+                    new float[INTERMEDIATE_SIZE * HIDDEN_SIZE], INTERMEDIATE_SIZE, HIDDEN_SIZE
+            );
+            Q8Matrix zeroDown = Q8Matrix.quantizeFromFloat(
+                    new float[HIDDEN_SIZE * INTERMEDIATE_SIZE], HIDDEN_SIZE, INTERMEDIATE_SIZE
+            );
             for (int e = 0; e < NUM_EXPERTS; e++) {
                 ZenzWeights.DenseMlpWeights ex = moeLayer.moeMlp.experts[e];
-                Arrays.fill(ex.gateProj, 0.0f);
-                Arrays.fill(ex.upProj, 0.0f);
-                Arrays.fill(ex.downProj, 0.0f);
+                ex.gateProj = zeroGateUp;
+                ex.upProj = zeroGateUp;
+                ex.downProj = zeroDown;
             }
             ZenzWeights.DenseMlpWeights active = moeLayer.moeMlp.experts[chosenExpert];
             // gate = 1.0, up = 1.0 -> inner = silu(1.0) * 1.0; down sums into dim 0 only.
+            float[] activeGateUp = new float[INTERMEDIATE_SIZE * HIDDEN_SIZE];
             float invH = 1.0f / HIDDEN_SIZE;
             for (int d = 0; d < HIDDEN_SIZE; d++) {
-                active.gateProj[d] = invH;
-                active.upProj[d] = invH;
+                activeGateUp[d] = invH;
             }
-            active.downProj[0] = 1.0f;
+            float[] activeDown = new float[HIDDEN_SIZE * INTERMEDIATE_SIZE];
+            activeDown[0] = 1.0f;
+            active.gateProj = Q8Matrix.quantizeFromFloat(activeGateUp, INTERMEDIATE_SIZE, HIDDEN_SIZE);
+            active.upProj = Q8Matrix.quantizeFromFloat(activeGateUp, INTERMEDIATE_SIZE, HIDDEN_SIZE);
+            active.downProj = Q8Matrix.quantizeFromFloat(activeDown, HIDDEN_SIZE, INTERMEDIATE_SIZE);
 
-            // Embed dim 0 differentiated so logit[1] - logit[0] directly measures finalNormed[0].
-            Arrays.fill(weights.embedTokens(), 0.0f);
-            for (int t = 0; t < VOCAB_SIZE; t++) {
-                Arrays.fill(weights.embedTokens(), t * HIDDEN_SIZE, (t + 1) * HIDDEN_SIZE, 1.0f);
+            // Embed dim 0 differentiated so logit[1] - logit[0] directly measures finalNormed[0] with zero Q8 row skew.
+            float[] embed = new float[VOCAB_SIZE * HIDDEN_SIZE];
+            for (int t = 2; t < VOCAB_SIZE; t++) {
+                Arrays.fill(embed, t * HIDDEN_SIZE, (t + 1) * HIDDEN_SIZE, 1.0f);
             }
-            weights.embedTokens()[1 * HIDDEN_SIZE] = 2.0f; // token 1 puts extra +1 on dim 0
+            embed[0] = 1.0f; // token 0: [1, 0, ..., 0]
+            embed[1 * HIDDEN_SIZE] = 2.0f; // token 1: [2, 0, ..., 0]
+            weights.setEmbedTokens(Q8Matrix.quantizeFromFloat(embed, VOCAB_SIZE, HIDDEN_SIZE));
 
             ZenzForward forward = new ZenzForward(weights, bundle.engramHash());
             float[] logits = forward.forwardFullNoCache(new int[]{10});
@@ -209,7 +223,7 @@ class ZenzInferenceTest {
             double expectedLogitDiff = (1.0 + expectedDelta) * invRms;
 
             float actualLogitDiff = logits[1] - logits[0];
-            assertEquals(expectedLogitDiff, actualLogitDiff, 1e-4, "MoE Top-1 softmax scaling mismatch");
+            assertEquals(expectedLogitDiff, actualLogitDiff, 2e-2, "MoE Top-1 softmax scaling mismatch (Q8 tol)");
             assertNotEquals(0.0f, actualLogitDiff);
             assertEquals(8, config.numLocalExperts());
         }
@@ -225,13 +239,16 @@ class ZenzInferenceTest {
 
         // Identity layers: make prompt tokens positive, EOS (3) negative, and 'A' (65) uniquely highest.
         int tokenA = tokenIdForAscii(bundle.tokenizer(), 'A');
-        float[] embed = weights.embedTokens();
+        float[] embed = new float[VOCAB_SIZE * HIDDEN_SIZE];
         for (int t = 0; t < VOCAB_SIZE; t++) {
             float val = (t == 3) ? -1.0f : (t == tokenA ? 2.0f : 0.5f);
             Arrays.fill(embed, t * HIDDEN_SIZE, (t + 1) * HIDDEN_SIZE, val);
         }
+        weights.setEmbedTokens(Q8Matrix.quantizeFromFloat(embed, VOCAB_SIZE, HIDDEN_SIZE));
 
         ZenzConversionEngine engine = new ZenzConversionEngine("zenz-synthetic", bundle, weights);
+        assertFalse(bundle.isOpen(), "SafeTensorsFile bundle must be closed immediately after loading weights");
+        assertTrue(engine.weights().estimatedWeightMemoryBytes() > 0L);
         try {
             assertTrue(engine.isReady());
             assertEquals("zenz", engine.engineId());
@@ -255,6 +272,16 @@ class ZenzInferenceTest {
         assertFalse(engine.isReady());
         ConversionResult afterClose = engine.convert(ConversionRequest.simple("ab"));
         assertTrue(afterClose.fallbackUsed());
+    }
+
+    private static float[] dequantizeAllRows(Q8Matrix matrix) {
+        int rows = matrix.rows();
+        int cols = matrix.cols();
+        float[] out = new float[rows * cols];
+        for (int r = 0; r < rows; r++) {
+            matrix.dequantizeRow(r, out, r * cols);
+        }
+        return out;
     }
 
     private static int tokenIdForAscii(ZenzTokenizer tokenizer, char ch) {

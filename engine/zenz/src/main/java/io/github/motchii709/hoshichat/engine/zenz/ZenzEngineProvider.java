@@ -43,17 +43,9 @@ public final class ZenzEngineProvider implements EngineProvider {
         Path mergesPath = resolveFile(spec, modelRootDir, ZenzModelBundle.MERGES_FILE);
         Path weightsPath = resolveFile(spec, modelRootDir, ZenzModelBundle.WEIGHTS_FILE);
 
+        int threads = options != null ? options.threads() : 0;
         ZenzModelBundle bundle = ZenzModelBundle.open(configPath, vocabPath, mergesPath, weightsPath);
-        try {
-            return new ZenzConversionEngine(spec.modelId(), bundle);
-        } catch (RuntimeException e) {
-            try {
-                bundle.close();
-            } catch (Exception closeError) {
-                e.addSuppressed(closeError);
-            }
-            throw e;
-        }
+        return ZenzConversionEngine.loadFromBundle(spec.modelId(), bundle, threads);
     }
 
     private static Path resolveFile(ModelSpec spec, Path modelRootDir, String fileName) {
