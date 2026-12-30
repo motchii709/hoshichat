@@ -124,6 +124,58 @@ public final class ZenzEngramHash {
         return new EngramSlots(slot2, slot3, slot4);
     }
 
+    /**
+     * Computes 2-gram, 3-gram, and 4-gram Engram lookup slots for a single position {@code pos}
+     * within {@code tokenIds} without allocating temporary arrays.
+     *
+     * <p>Writes {@code [slot2, slot3, slot4]} into {@code outSlots[0..2]}.
+     */
+    public void computeSlotAt(int[] tokenIds, int pos, int[] outSlots) {
+        Objects.requireNonNull(tokenIds, "tokenIds");
+        Objects.requireNonNull(outSlots, "outSlots");
+        if (pos < 0 || pos >= tokenIds.length) {
+            throw new IndexOutOfBoundsException("pos " + pos + " out of bounds for length " + tokenIds.length);
+        }
+        if (outSlots.length < 3) {
+            throw new IllegalArgumentException("outSlots length must be >= 3, got " + outSlots.length);
+        }
+
+        boolean recent = isOutputStartMarkerAt(tokenIds, pos, 0);
+        int token0 = recent ? tokenAt(tokenIds, pos, 3) : tokenAt(tokenIds, pos, 0);
+        int code = (token0 + 1) * SEED_MULT;
+
+        recent |= isOutputStartMarkerAt(tokenIds, pos, 1);
+        int token1 = recent ? tokenAt(tokenIds, pos, 4) : tokenAt(tokenIds, pos, 1);
+        code ^= (token1 + 1) * SALT_ORDER_2;
+        outSlots[0] = finalizeSlot(code, mask2);
+
+        recent |= isOutputStartMarkerAt(tokenIds, pos, 2);
+        int token2 = recent ? tokenAt(tokenIds, pos, 5) : tokenAt(tokenIds, pos, 2);
+        code ^= (token2 + 1) * SALT_ORDER_3;
+        outSlots[1] = finalizeSlot(code, mask3);
+
+        recent |= isOutputStartMarkerAt(tokenIds, pos, 3);
+        int token3 = recent ? tokenAt(tokenIds, pos, 6) : tokenAt(tokenIds, pos, 3);
+        code ^= (token3 + 1) * SALT_ORDER_4;
+        outSlots[2] = finalizeSlot(code, mask4);
+    }
+
+    private static int finalizeSlot(int code, int mask) {
+        int mixed = (code ^ ((code >> 16) & 0xFFFF)) * FINALIZER_MULT;
+        return (mixed ^ ((mixed >> 15) & 0x1FFFF)) & mask;
+    }
+
+    private int tokenAt(int[] tokenIds, int pos, int lag) {
+        int idx = pos - lag;
+        return idx < 0 ? sentinelId : tokenIds[idx];
+    }
+
+    private boolean isOutputStartMarkerAt(int[] tokenIds, int pos, int lag) {
+        return tokenAt(tokenIds, pos, lag) == MARKER_BYTE_2
+                && tokenAt(tokenIds, pos, lag + 1) == MARKER_BYTE_1
+                && tokenAt(tokenIds, pos, lag + 2) == MARKER_BYTE_0;
+    }
+
     public int sentinelId() {
         return sentinelId;
     }
