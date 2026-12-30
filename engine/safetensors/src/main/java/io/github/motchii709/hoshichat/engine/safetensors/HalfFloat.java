@@ -4,7 +4,34 @@ package io.github.motchii709.hoshichat.engine.safetensors;
  * Pure Java 17 IEEE 754 binary16 (FP16) and bfloat16 (BF16) conversion utilities.
  */
 public final class HalfFloat {
+    private static final float[] FP16_LUT = buildFp16Lut();
+
     private HalfFloat() {
+    }
+
+    private static float[] buildFp16Lut() {
+        float[] lut = new float[65536];
+        for (int i = 0; i < 65536; i++) {
+            lut[i] = fp16ToFloat((short) i);
+        }
+        return lut;
+    }
+
+    /**
+     * Converts an IEEE 754 binary16 (FP16) bit pattern to binary32 ({@code float}) using
+     * a precomputed 65,536-entry (256 KiB) lookup table.
+     * Matches {@link #fp16ToFloat(short)} bit-for-bit for every possible {@code short} value.
+     */
+    public static float fp16ToFloatFast(short bits) {
+        return FP16_LUT[bits & 0xFFFF];
+    }
+
+    /**
+     * Alias for {@link #fp16ToFloatFast(short)}.
+     * Matches {@link #fp16ToFloat(short)} bit-for-bit for every possible {@code short} value.
+     */
+    public static float fp16ToFloatLut(short bits) {
+        return FP16_LUT[bits & 0xFFFF];
     }
 
     /**

@@ -16,6 +16,7 @@ public final class TensorOpsProvider {
     private static final String MRJ_VECTOR_CLASS =
             "io.github.motchii709.hoshichat.engine.safetensors.VectorTensorOps";
 
+    private static final String SCALAR_BACKEND_INFO = "scalar-unrolled-lut";
     private static final TensorOps INSTANCE = resolve();
 
     private TensorOpsProvider() {
@@ -26,6 +27,14 @@ public final class TensorOpsProvider {
      */
     public static TensorOps get() {
         return INSTANCE;
+    }
+
+    /**
+     * Returns a descriptive identifier for the active backend capabilities
+     * (for example {@code "scalar-unrolled-lut"} when using the Pure Java 17 kernel set).
+     */
+    public static String backendInfo() {
+        return INSTANCE == ScalarTensorOps.INSTANCE ? SCALAR_BACKEND_INFO : INSTANCE.backendName();
     }
 
     private static TensorOps resolve() {
