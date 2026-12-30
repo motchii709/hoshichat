@@ -180,5 +180,26 @@ public class CommonConfigs {
                     "-1が指定されている場合、チームメッセージは転送されません。")
             .defineInRange("forward_team_msg_level", -1, -1, Integer.MAX_VALUE);
 
+    public static final ModConfigSpec.ConfigValue<String> conversionEngine = builder
+            .comment("かな漢字変換エンジン。\n" +
+                    "利用可能: google / mitsume / zenz / romaji_only")
+            .define("conversion_engine", "google");
+    public static final ModConfigSpec.ConfigValue<String> neuralModelId = builder
+            .comment("ニューラルIMEエンジン使用時のモデルID。\n" +
+                    "例: mitsume-v1-nano, mitsume-v1-xsmall, mitsume-v1-small, mitsume-v1-medium, zenz-v3.5-xsmall")
+            .define("neural_model_id", "mitsume-v1-xsmall");
+    public static final ModConfigSpec.BooleanValue neuralAutoDownload = builder
+            .comment("モデル未ダウンロード時に自動取得を試みるかどうか（P0では明示コマンド推奨）。")
+            .define("neural_auto_download", false);
+    public static final ModConfigSpec.IntValue neuralThreads = builder
+            .comment("推論スレッド数（0 = 自動、上限 16）。")
+            .defineInRange("neural_threads", 0, 0, 16);
+    public static final ModConfigSpec.IntValue neuralTimeoutMs = builder
+            .comment("変換タイムアウト（ミリ秒）。")
+            .defineInRange("neural_timeout_ms", 1500, 100, 10000);
+    public static final ModConfigSpec.BooleanValue neuralFallbackToGoogle = builder
+            .comment("ニューラルエンジンが利用不可またはタイムアウト時に Google CGI API へフォールバックするかどうか。")
+            .define("neural_fallback_to_google", true);
+
     public static final ModConfigSpec COMMON_SPEC = builder.build();
 }

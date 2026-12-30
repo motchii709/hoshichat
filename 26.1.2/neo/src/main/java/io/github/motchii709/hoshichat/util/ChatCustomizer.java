@@ -1,6 +1,7 @@
 package io.github.motchii709.hoshichat.util;
 
 import io.github.motchii709.hoshichat.config.CommonConfigs;
+import io.github.motchii709.hoshichat.engine.HoshiChatEngineService;
 
 import java.util.LinkedHashMap;
 import java.util.Set;
@@ -74,13 +75,21 @@ public class ChatCustomizer {
                         formatOriginal.replace("$0", original),
                         () -> {
                             String hiragana = applyDictionary(converted, mergedDictionary, Converter::romajiToHiragana);
-                            String japanese = applyDictionary(hiragana, mergedDictionary, Converter::hiraganaToJapanese);
+                            String japanese = applyDictionary(
+                                    hiragana,
+                                    mergedDictionary,
+                                    h -> HoshiChatEngineService.get().convertHiragana(h, userDictionary, serverDictionary)
+                            );
                             return formatConverted.replace("$0", japanese);
                         }
                 );
             } else {
                 String hiragana = applyDictionary(converted, mergedDictionary, Converter::romajiToHiragana);
-                String japanese = applyDictionary(hiragana, mergedDictionary, Converter::hiraganaToJapanese);
+                String japanese = applyDictionary(
+                        hiragana,
+                        mergedDictionary,
+                        h -> HoshiChatEngineService.get().convertHiragana(h, userDictionary, serverDictionary)
+                );
                 result = formatOriginal.replace("$0", original) + "\n" +
                         formatConverted.replace("$0", japanese);
             }

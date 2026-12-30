@@ -3,8 +3,11 @@ package io.github.motchii709.hoshichat;
 import io.github.motchii709.hoshichat.compat.SDLinkServerChatEvent;
 import io.github.motchii709.hoshichat.compat.mohist.MohistHelper;
 import io.github.motchii709.hoshichat.config.CommonConfigs;
+import io.github.motchii709.hoshichat.engine.HoshiChatEngineService;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.server.ServerStartingEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.fml.DistExecutor;
 import net.minecraftforge.fml.ModList;
@@ -13,6 +16,7 @@ import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.config.ModConfig;
 import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
+import net.minecraftforge.fml.loading.FMLPaths;
 
 // The value here should match an entry in the META-INF/mods.toml file
 @Mod(ModMain.MODID)
@@ -23,6 +27,17 @@ public class ModMain {
         IEventBus modEventBus = FMLJavaModLoadingContext.get().getModEventBus();
         modEventBus.addListener(this::commonSetup);
         ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON, CommonConfigs.COMMON_SPEC);
+        HoshiChatEngineService.get().setSettingsSupplier(() -> new HoshiChatEngineService.EngineSettings(
+                CommonConfigs.conversionEngine.get(),
+                CommonConfigs.neuralModelId.get(),
+                CommonConfigs.neuralAutoDownload.get(),
+                CommonConfigs.neuralThreads.get(),
+                CommonConfigs.neuralTimeoutMs.get(),
+                CommonConfigs.neuralFallbackToGoogle.get(),
+                FMLPaths.CONFIGDIR.get().resolve(MODID).resolve("models")
+        ));
+        MinecraftForge.EVENT_BUS.addListener(ModMain::onServerStarting);
+        MinecraftForge.EVENT_BUS.addListener(ModMain::onServerStopping);
 
         // sdlink compat
         DistExecutor.unsafeRunWhenOn(Dist.DEDICATED_SERVER, () -> () -> {
@@ -47,5 +62,13 @@ public class ModMain {
     }
 
     private void commonSetup(final FMLCommonSetupEvent event) {
+    }
+
+    private static void onServerStarting(final ServerStartingEvent event) {
+        HoshiChatEngineService.get().start();
+    }
+
+    private static void onServerStopping(final ServerStoppingEvent event) {
+        HoshiChatEngineService.get().shutdown();
     }
 }

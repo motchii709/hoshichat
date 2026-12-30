@@ -1,6 +1,7 @@
 package io.github.motchii709.hoshichat;
 
 import io.github.motchii709.hoshichat.config.CommonConfigs;
+import io.github.motchii709.hoshichat.engine.HoshiChatEngineService;
 import io.github.motchii709.hoshichat.event.CommandRegisterer;
 import io.github.motchii709.hoshichat.event.PlayerCloneEvent;
 import io.github.motchii709.hoshichat.event.ServerChat;
@@ -9,15 +10,37 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
+import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.server.ServerStartingEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 
 @Mod(Constants.MODID)
 public class ModMain {
     public ModMain(IEventBus modEventBus, ModContainer modContainer) {
         Constants.LOGGER.debug(Constants.INITIALIZING, ModUtils.id("26.1.2-neo"));
         modContainer.registerConfig(ModConfig.Type.COMMON, CommonConfigs.COMMON_SPEC);
+        HoshiChatEngineService.get().setSettingsSupplier(() -> new HoshiChatEngineService.EngineSettings(
+                CommonConfigs.conversionEngine.get(),
+                CommonConfigs.neuralModelId.get(),
+                CommonConfigs.neuralAutoDownload.get(),
+                CommonConfigs.neuralThreads.get(),
+                CommonConfigs.neuralTimeoutMs.get(),
+                CommonConfigs.neuralFallbackToGoogle.get(),
+                FMLPaths.CONFIGDIR.get().resolve(Constants.MODID).resolve("models")
+        ));
+        NeoForge.EVENT_BUS.addListener(ModMain::onServerStarting);
+        NeoForge.EVENT_BUS.addListener(ModMain::onServerStopping);
         NeoForge.EVENT_BUS.addListener(CommandRegisterer::registerCommands);
         NeoForge.EVENT_BUS.addListener(PlayerCloneEvent::onPlayerClone);
         NeoForge.EVENT_BUS.addListener(EventPriority.HIGHEST, ServerChat::onChat);
+    }
+
+    private static void onServerStarting(final ServerStartingEvent event) {
+        HoshiChatEngineService.get().start();
+    }
+
+    private static void onServerStopping(final ServerStoppingEvent event) {
+        HoshiChatEngineService.get().shutdown();
     }
 }
