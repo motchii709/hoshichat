@@ -1,10 +1,13 @@
 package io.github.motchii709.hoshichat.engine.api;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Provides canonical English word lookup and disambiguation scores for mixed
@@ -40,6 +43,51 @@ public interface EnglishWordOracle {
      */
     static EnglishWordOracle defaultMinecraftOracle() {
         return DefaultMinecraftOracle.INSTANCE;
+    }
+
+    /**
+     * Builds an oracle from installed Minecraft mod display names and mod IDs.
+     * Extracts ASCII English tokens (length &gt;= 3), preserves canonical display casing,
+     * skips generic stop words and known Japanese collision words, and registers
+     * spaceless compounds for two-word display names (e.g. {@code "Ars Nouveau"} -&gt;
+     * {@code arsnouveau -&gt; ArsNouveau}).
+     */
+    static EnglishWordOracle fromModNames(Collection<String> modDisplayNamesAndIds) {
+        if (modDisplayNamesAndIds == null || modDisplayNamesAndIds.isEmpty()) {
+            return EmptyOracle.INSTANCE;
+        }
+        Map<String, String> words = new LinkedHashMap<>();
+        int maxLen = 0;
+        for (String raw : modDisplayNamesAndIds) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            String[] parts = raw.split("[\\s_\\-./:()\\[\\]+]+");
+            List<String> kept = new ArrayList<>(parts.length);
+            for (String part : parts) {
+                if (part.length() < 3 || !ModNamesOracle.isAllAsciiLetters(part)) {
+                    continue;
+                }
+                String lower = part.toLowerCase(Locale.ROOT);
+                if (ModNamesOracle.isExcluded(lower)) {
+                    continue;
+                }
+                kept.add(part);
+                maxLen = Math.max(maxLen, ModNamesOracle.putPreferringCased(words, lower, part));
+            }
+            if (kept.size() == 2) {
+                String compoundDisplay = kept.get(0) + kept.get(1);
+                String compoundLower = compoundDisplay.toLowerCase(Locale.ROOT);
+                if (compoundLower.length() <= ModNamesOracle.MAX_COMPOUND_LENGTH
+                        && !ModNamesOracle.JAPANESE_COLLISIONS.contains(compoundLower)) {
+                    maxLen = Math.max(maxLen, ModNamesOracle.putPreferringCased(words, compoundLower, compoundDisplay));
+                }
+            }
+        }
+        if (words.isEmpty()) {
+            return EmptyOracle.INSTANCE;
+        }
+        return new ModNamesOracle(Map.copyOf(words), Math.max(maxLen, DEFAULT_MAX_WORD_LENGTH));
     }
 
     /**
@@ -296,7 +344,23 @@ public interface EnglishWordOracle {
                 Map.entry("json", "JSON"),
                 Map.entry("toml", "TOML"),
                 Map.entry("yaml", "YAML"),
-                Map.entry("wiki", "Wiki")
+                Map.entry("wiki", "Wiki"),
+                // Added for IME-grade odd-chunk / suru-verb / gameplay coverage
+                Map.entry("lava", "lava"),
+                Map.entry("loop", "loop"),
+                Map.entry("local", "local"),
+                Map.entry("share", "share"),
+                Map.entry("make", "make"),
+                Map.entry("save", "save"),
+                Map.entry("load", "load"),
+                Map.entry("copy", "copy"),
+                Map.entry("paste", "paste"),
+                Map.entry("reset", "reset"),
+                Map.entry("test", "test"),
+                Map.entry("check", "check"),
+                Map.entry("sync", "sync"),
+                Map.entry("fork", "fork"),
+                Map.entry("create", "create")
         );
 
         private static final int MAX_LEN = computeMaxLength();
@@ -338,6 +402,91 @@ public interface EnglishWordOracle {
                 max = Math.max(max, key.length());
             }
             return Math.max(max, DEFAULT_MAX_WORD_LENGTH);
+        }
+    }
+
+    final class ModNamesOracle implements EnglishWordOracle {
+        private static final double MOD_WORD_SCORE = 0.8;
+        private static final int MAX_COMPOUND_LENGTH = 32;
+
+        private static final Set<String> STOP_WORDS = Set.of(
+                "the", "and", "for", "lib", "api", "core", "common", "data",
+                "base", "plus", "more", "better", "simple", "extra", "just",
+                "not", "all", "new", "old", "fix", "add", "one", "two",
+                "pro", "neo", "mc"
+        );
+
+        private static final Set<String> JAPANESE_COLLISIONS = Set.of(
+                "mitsume", "tsuki", "hoshi", "kaze", "hana", "kumo", "sora",
+                "mori", "yama", "kawa", "umi", "ame", "yuki", "hikari",
+                "akari", "kanade", "yomi", "tsumugi", "modoru", "sore",
+                "kore", "are", "nani", "hito", "mono", "koto", "toki",
+                "naka", "ue", "shita", "mae", "ato", "ima", "desu",
+                "masu", "suru"
+        );
+
+        private final Map<String, String> words;
+        private final int maxLen;
+
+        ModNamesOracle(Map<String, String> words, int maxLen) {
+            this.words = words;
+            this.maxLen = maxLen;
+        }
+
+        @Override
+        public Optional<String> lookupCanonical(String lowerWord) {
+            if (lowerWord == null || lowerWord.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.ofNullable(words.get(lowerWord.toLowerCase(Locale.ROOT)));
+        }
+
+        @Override
+        public double englishVsJapaneseScore(String lowerWord) {
+            if (lowerWord == null || lowerWord.isEmpty()) {
+                return 0.0;
+            }
+            return words.containsKey(lowerWord.toLowerCase(Locale.ROOT)) ? MOD_WORD_SCORE : 0.0;
+        }
+
+        @Override
+        public int maxWordLength() {
+            return maxLen;
+        }
+
+        private static boolean isExcluded(String lower) {
+            return STOP_WORDS.contains(lower) || JAPANESE_COLLISIONS.contains(lower);
+        }
+
+        private static int putPreferringCased(Map<String, String> words, String lower, String display) {
+            String existing = words.get(lower);
+            if (existing == null || (!hasUppercase(existing) && hasUppercase(display))) {
+                words.put(lower, display);
+            }
+            return lower.length();
+        }
+
+        private static boolean isAllAsciiLetters(String s) {
+            if (s.isEmpty()) {
+                return false;
+            }
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean hasUppercase(String s) {
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c >= 'A' && c <= 'Z') {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }
