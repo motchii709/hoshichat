@@ -293,7 +293,7 @@ class RomajiEnglishSegmenterTest {
     }
 
     @Test
-    void handlesShiftCapitalizationAndCamelCaseWithoutBreakingAutoCapJapanese() {
+    void handlesShiftCapitalizationAndCamelCaseUnconditionally() {
         assertEquals(
                 List.of(new Segment(true, "Google"), new Segment(false, "hakensaku")),
                 segment("Googlehakensaku")
@@ -303,6 +303,10 @@ class RomajiEnglishSegmenterTest {
                 segment("CreateModtsukau")
         );
         assertEquals(
+                List.of(new Segment(true, "Krapfen"), new Segment(false, "tabetai")),
+                segment("Krapfentabetai")
+        );
+        assertEquals(
                 List.of(
                         new Segment(false, "kyouha"),
                         new Segment(true, "GitHub"),
@@ -310,9 +314,13 @@ class RomajiEnglishSegmenterTest {
                 ),
                 segment("kyouhaGitHubde")
         );
-        assertEquals(List.of(new Segment(false, "Konnichiwa")), segment("Konnichiwa"));
-        assertEquals(List.of(new Segment(false, "Arigatou")), segment("Arigatou"));
-        assertEquals(List.of(new Segment(false, "Kyouhaiitenkidesune")), segment("Kyouhaiitenkidesune"));
+        // Sweet IME rule: ANY token starting with [A-Z] without an English+Japanese split stays English
+        assertEquals(List.of(new Segment(true, "Konnichiwa")), segment("Konnichiwa"));
+        assertEquals(List.of(new Segment(false, "konnichiwa")), segment("konnichiwa"));
+        assertEquals(List.of(new Segment(true, "Arigatou")), segment("Arigatou"));
+        assertEquals(List.of(new Segment(true, "Mekanism")), segment("Mekanism"));
+        assertEquals(List.of(new Segment(true, "Xyzzy")), segment("Xyzzy"));
+        assertEquals(List.of(new Segment(true, "Kyouhaiitenkidesune")), segment("Kyouhaiitenkidesune"));
     }
 
     @Test

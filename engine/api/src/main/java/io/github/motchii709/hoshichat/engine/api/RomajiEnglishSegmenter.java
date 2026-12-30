@@ -434,6 +434,14 @@ public final class RomajiEnglishSegmenter {
             }
         }
 
+        // Sweet IME rule: ANY token starting with [A-Z] is unconditionally treated as English.
+        // If the Viterbi DP split off an English prefix at index 0 (e.g. Googlehakensaku, CreateModtsukau,
+        // Krapfentabetai), keep that split; otherwise keep the entire capitalized token as English.
+        if (n > 0 && isUppercaseAscii(token.charAt(0)) && !(isEnglishEdge[0] && nextIdx[0] > 0)) {
+            appendSegment(out, true, token, false);
+            return;
+        }
+
         int pos = 0;
         while (pos < n) {
             if (isEnglishEdge[pos] && nextIdx[pos] > pos) {
@@ -620,7 +628,7 @@ public final class RomajiEnglishSegmenter {
             // Only cut before lowercase tail if there is a clean odd-consonant boundary
             char lastCh = Character.toLowerCase(lower.charAt(lower.length() - 1));
             char nextCh = Character.toLowerCase(token.charAt(j));
-            if (isVowel(lastCh) || lastCh == 'n' || isVowelOrY(nextCh)) {
+            if (isVowel(lastCh) || (lastCh == 'n' && isVowelOrY(nextCh)) || isVowelOrY(nextCh)) {
                 return false;
             }
         }
@@ -628,16 +636,14 @@ public final class RomajiEnglishSegmenter {
         boolean internalCamel = hasInternalCamelCase(word);
         boolean odd = hasOddRomaji(lower, romajiToHiragana);
 
-        // At token start (auto-capitalization zone), require CamelCase or strong odd romaji
-        // so sentence-start Japanese words like "Konnichiwa" / "Arigatou" stay Japanese
+        // At token start: allow prefix splits (CamelCase or strong odd romaji) to compete in the DP.
+        // Whole capitalized tokens without a prefix split (e.g. Konnichiwa, Mekanism, Xyzzy) are
+        // unconditionally treated as English by the Sweet IME fallback in segmentAsciiToken.
         if (i == 0) {
-            if (internalCamel) {
-                return true;
-            }
             if (j < token.length()) {
-                return hasStrongOddChunk(lower, romajiToHiragana.apply(lower), romajiToHiragana);
+                return internalCamel || hasStrongOddChunk(lower, romajiToHiragana.apply(lower), romajiToHiragana);
             }
-            return odd;
+            return false;
         }
 
         // Mid-token uppercase is a strong intentional English signal
