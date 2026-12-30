@@ -1,0 +1,192 @@
+name: Neural Verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_scope:
+        description: 'Model families to download and verify'
+        type: choice
+        required: true
+        default: 'both'
+        options:
+          - both
+          - zenz
+          - mitsume
+
+jobs:
+  neural-verify:
+    name: neural-verify (${{ inputs.model_scope || 'both' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MODEL_SCOPE: ${{ inputs.model_scope || 'both' }}
+      MODEL_DIR: ${{ runner.temp }}/hoshichat-models
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup JDK 25 for Gradle
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup JDK 17 toolchain
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Cache zenz-v3.5-xsmall model artifacts
+        id: cache-zenz
+        if: ${{ env.MODEL_SCOPE == 'both' || env.MODEL_SCOPE == 'zenz' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hoshichat-models/zenz-v3.5-xsmall
+          key: hoshichat-zenz-v3.5-xsmall-63e6a354f3b5-af158f991f81-67fd752abb09-dde8cf4cc72f-6991de1d31cf-8824f125aa52
+
+      - name: Cache mitsume-v1 shared dictionary artifacts
+        id: cache-mitsume-shared
+        if: ${{ env.MODEL_SCOPE == 'both' || env.MODEL_SCOPE == 'mitsume' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hoshichat-models/shared/mitsume-v1
+          key: hoshichat-mitsume-v1-shared-d4bc2913c05d-53247a324f0b-14cc2904402d
+
+      - name: Cache mitsume-v1-nano and mitsume-v1-xsmall weights
+        id: cache-mitsume-models
+        if: ${{ env.MODEL_SCOPE == 'both' || env.MODEL_SCOPE == 'mitsume' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/hoshichat-models/mitsume-v1-nano
+            ${{ runner.temp }}/hoshichat-models/mitsume-v1-xsmall
+          key: hoshichat-mitsume-v1-nano-xsmall-1033a6026f48-4eb058ebef9c-7ad55a616891-55a6a722ab99
+
+      - name: Download and SHA-256 verify model files
+        id: fetch-models
+        shell: bash
+        run: |
+          set -euo pipefail
+          summary_file="${RUNNER_TEMP}/verified-models.md"
+          : > "$summary_file"
+
+          fetch_and_verify() {
+            local rel_path="$1"
+            local url="$2"
+            local expected_sha256="$3"
+            local dest="${MODEL_DIR}/${rel_path}"
+            local tmp="${dest}.part"
+
+            mkdir -p "$(dirname "$dest")"
+
+            if [[ -f "$dest" ]]; then
+              local existing_sha
+              existing_sha="$(sha256sum "$dest" | awk '{print $1}')"
+              if [[ "$existing_sha" == "$expected_sha256" ]]; then
+                echo "CACHE OK: ${rel_path} (${expected_sha256})"
+                echo "| \`${rel_path}\` | cache | \`${expected_sha256:0:16}...\` | OK |" >> "$summary_file"
+                return 0
+              fi
+              echo "CACHE MISMATCH: ${rel_path} (got ${existing_sha}, expected ${expected_sha256}); re-downloading..."
+              rm -f "$dest"
+            fi
+
+            echo "DOWNLOADING: ${rel_path}"
+            curl -fSL --retry 3 --retry-delay 5 -o "$tmp" "$url"
+            local actual_sha
+            actual_sha="$(sha256sum "$tmp" | awk '{print $1}')"
+            if [[ "$actual_sha" != "$expected_sha256" ]]; then
+              echo "::error::SHA-256 mismatch for ${rel_path}: expected ${expected_sha256}, got ${actual_sha}"
+              rm -f "$tmp"
+              exit 1
+            fi
+            mv -f "$tmp" "$dest"
+            echo "VERIFIED: ${rel_path} (${actual_sha})"
+            echo "| \`${rel_path}\` | download | \`${actual_sha:0:16}...\` | OK |" >> "$summary_file"
+          }
+
+          if [[ "$MODEL_SCOPE" == "both" || "$MODEL_SCOPE" == "zenz" ]]; then
+            ZENZ_BASE="https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall/resolve/main"
+            fetch_and_verify "zenz-v3.5-xsmall/model.safetensors"       "${ZENZ_BASE}/model.safetensors"       "63e6a354f3b51808221ab8165417f9d8800810c6c75c1cef922ba3aea80a43e9"
+            fetch_and_verify "zenz-v3.5-xsmall/config.json"             "${ZENZ_BASE}/config.json"             "af158f991f814b915562deb0d6a635a472f40943d7c59dda0def2793ee2d5e04"
+            fetch_and_verify "zenz-v3.5-xsmall/vocab.json"              "${ZENZ_BASE}/vocab.json"              "67fd752abb091e649a9bb08bcb2b52b27cd6e3893ff5ee6e391e5555c0a90e0f"
+            fetch_and_verify "zenz-v3.5-xsmall/merges.txt"              "${ZENZ_BASE}/merges.txt"              "dde8cf4cc72f4d6eb7461a1c7dde6847916f0ad405395238aaf67501e2803ca7"
+            fetch_and_verify "zenz-v3.5-xsmall/tokenizer_config.json"   "${ZENZ_BASE}/tokenizer_config.json"   "6991de1d31cfc9dc8b3c98012a6a5d672f5df8e04bbd4ffef26df6f979d80fce"
+            fetch_and_verify "zenz-v3.5-xsmall/special_tokens_map.json" "${ZENZ_BASE}/special_tokens_map.json" "8824f125aa522027bdd92cd6ca33f51f716e2eef3664689d4168b40f47d3560f"
+          fi
+
+          if [[ "$MODEL_SCOPE" == "both" || "$MODEL_SCOPE" == "mitsume" ]]; then
+            MITSUME_NANO_BASE="https://huggingface.co/sizumita/mitsume-v1-nano/resolve/main"
+            MITSUME_XSMALL_BASE="https://huggingface.co/sizumita/mitsume-v1-xsmall/resolve/main"
+
+            fetch_and_verify "shared/mitsume-v1/lexicon.dict"   "${MITSUME_XSMALL_BASE}/lexicon.dict"      "d4bc2913c05dc6ef3133aea5f803853003175331b14c408ed58cc01d8feec583"
+            fetch_and_verify "shared/mitsume-v1/english.dat"    "${MITSUME_XSMALL_BASE}/english.dat"       "53247a324f0baeb0da71999aabc991f364fc407209b1587fc9ab28263114e7e3"
+            fetch_and_verify "shared/mitsume-v1/vocab.json"     "${MITSUME_XSMALL_BASE}/vocab.json"        "14cc2904402d95ee037070133d0964663d34145d189dbc9997950d4d8c577bb7"
+
+            fetch_and_verify "mitsume-v1-nano/model.safetensors"   "${MITSUME_NANO_BASE}/model.safetensors"   "1033a6026f485999dbfff62eac9aed7956bcdbcb2ab6f8a6eace09eb7d6f9a79"
+            fetch_and_verify "mitsume-v1-nano/config.json"         "${MITSUME_NANO_BASE}/config.json"         "4eb058ebef9c0089b3802c73b163e7cd06eeaf9b7590e7e19475766f7349f2ca"
+
+            fetch_and_verify "mitsume-v1-xsmall/model.safetensors" "${MITSUME_XSMALL_BASE}/model.safetensors" "7ad55a616891d16557354505facf59e7f1e813d2ef75c2c0a4d465bc506f7db2"
+            fetch_and_verify "mitsume-v1-xsmall/config.json"       "${MITSUME_XSMALL_BASE}/config.json"       "55a6a722ab99d289b2ffdd864b3979d3dbde20c9e514b3042efc857224fd193a"
+          fi
+
+      - name: Run real-model verification tests
+        id: run-verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod u+x ./gradlew
+          log_file="${RUNNER_TEMP}/neural-verify.log"
+
+          declare -a tasks=()
+          if [[ "$MODEL_SCOPE" == "both" || "$MODEL_SCOPE" == "zenz" ]]; then
+            tasks+=(":engine-zenz:test")
+          fi
+          if [[ "$MODEL_SCOPE" == "both" || "$MODEL_SCOPE" == "mitsume" ]]; then
+            tasks+=(":engine-mitsume:test")
+          fi
+
+          HOSHICHAT_REAL_MODEL_TESTS=true HOSHICHAT_MODEL_DIR="${MODEL_DIR}" \
+            ./gradlew "${tasks[@]}" --info 2>&1 | tee "$log_file"
+
+      - name: Publish job summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## HoshiChat Real-Model Verification Summary"
+            echo ""
+            echo "- **Model scope**: \`${MODEL_SCOPE}\`"
+            echo "- **Model directory**: \`${MODEL_DIR}\`"
+            echo "- **Outcome**: \`${{ job.status }}\`"
+            echo ""
+            if [[ -s "${RUNNER_TEMP}/verified-models.md" ]]; then
+              echo "### Verified Artifacts (SHA-256)"
+              echo "| File | Source | SHA-256 | Status |"
+              echo "|---|---|---|---|"
+              cat "${RUNNER_TEMP}/verified-models.md"
+              echo ""
+            fi
+            echo "### Conversion Results & Latency Benchmarks"
+            if [[ -f "${RUNNER_TEMP}/neural-verify.log" ]]; then
+              output_lines="$(grep -E 'STANDARD_OUT|\[zenz|\[mitsume|\[bench|latency|ms\b' "${RUNNER_TEMP}/neural-verify.log" | tail -n 120 || true)"
+              if [[ -n "$output_lines" ]]; then
+                echo '```text'
+                printf '%s\n' "$output_lines"
+                echo '```'
+              else
+                echo "_No benchmark or conversion stdout lines matched in test log._"
+              fi
+            else
+              echo "_Test log was not generated._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
