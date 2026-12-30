@@ -34,6 +34,24 @@ A server-side Minecraft mod that converts Romaji to Japanese in chat, forked fro
 - `/hoshichat` で個人設定の切替や辞書管理を行えます。
 - コンフィグで動作・無視タグ（`hoshichat_no_romaji`, `hoshichat_ignore`）・サーバー辞書を調整できます。
 
+## Constrained server benchmark / 限界環境でのサーバー実測
+
+Measured on 2026-12-30: Minecraft 1.20.1, Forge 47.4.22, Temurin Java 17.0.21.1+2, Windows 11, Intel Core i5-10310U @ 1.70 GHz. Each server used **one logical CPU** (CPU affinity + `-XX:ActiveProcessorCount=1`), Serial GC, `-Xms128m -Xmx1024m`, an identical pre-generated flat-world snapshot, and no connected players. The 1 GiB limit is the Java heap limit, **not a cap on total process memory**. Twelve idle samples were taken at 5-second intervals after successful startup.
+
+| Condition | Boot (s) | Median idle RSS (MiB) | Peak RSS through idle (MiB) | Last idle private bytes (MiB) | Median / max MSPT | Last sampled TPS |
+|---|---:|---:|---:|---:|---:|---:|
+| Forge only | 171.556 | 1136.54 | 1140.14 | 1256.54 | 1.245 / 44.636 | 20 |
+| Tsuki Chat v1.3.2 | 300.113 | 1105.25 | 1108.80 | 1254.50 | 2.780 / 56.320 | 20 |
+| HoshiChat v2.0.0-alpha.2 (`b2016e1`) | 329.316 | 1107.68 | 1130.59 | 1257.60 | 2.497 / 41.925 | 20 |
+
+All three servers booted, completed all 12 idle samples and stopped gracefully without an OOM. HoshiChat used `romaji_only`, with automatic downloads and Google fallback disabled; **neural weights/dictionaries were not loaded**. Tsuki Chat's Google API was not called. RSS is the Windows process working set; private bytes are the private commit at the last idle sample. The peak includes startup, excludes the subsequent HoshiChat conversion benchmark. Tsuki Chat emitted an initial overload warning; a final 20 TPS does not imply sustained 20 TPS throughout startup. These are single sequential runs, not statistical evidence of a speedup or lower memory overhead.
+
+Separate HoshiChat local console benchmark: 12 responses without fallback; first 27 ms, warm median 2 ms, maximum 284 ms (integer-millisecond timing). Nine of 12 outputs matched the expected phonetic target. `konnichiwa` produced `こんいちわ` in all three repetitions instead of `こんにちわ`; this is a known correctness issue in the measured revision. This is not a neural-model, network, or player-chat latency comparison.
+
+同一ワールド・1論理CPU・最大ヒープ1GiBの3条件で、起動・60秒のアイドル測定・正常終了を確認しました。HoshiChatの常駐メモリ中央値は約1,108 MiBです。ニューラルモデル未ロードの結果で、最低動作メモリや他MODより軽いことを保証するものではありません。実モデル・プレイヤーチャット・より小さいヒープは別条件で検証します。
+
+Measured HoshiChat source: [`b2016e1`](https://github.com/motchii709/hoshichat/commit/b2016e109012b13a6e06ac2aa0299a0d0b61bce7). [Build](https://github.com/motchii709/hoshichat/actions/runs/52742804610) / [Neural Verify](https://github.com/motchii709/hoshichat/actions/runs/52742915479). Snapshot benchmark result JSON SHA-256: `9543ff3e2a6b89cdc15b82a1c48593d60a51b870009f5dee87a0f7ec8abd2506`.
+
 ## Credits & Licenses / クレジットとライセンス
 
 - **Original Mod**: [Tsuki Chat](https://github.com/Meatwo310/tsuki-chat) by **Meatwo310** — MIT License
