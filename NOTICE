@@ -1,0 +1,47 @@
+HoshiChat Third-Party Notices and Attributions
+================================================
+
+HoshiChat is a fork of Tsuki Chat with optional on-demand Pure Java neural IME
+engines. Model weights and dictionaries are NOT bundled inside the HoshiChat mod
+JAR; they are downloaded separately on demand into the server/instance config
+directory.
+
+1. Tsuki Chat
+   Author: Meatwo310
+   Repository: https://github.com/Meatwo310/tsuki-chat
+   License: MIT License
+   Copyright (c) 2024-2026 Meatwo310
+   HoshiChat builds upon Tsuki Chat's Minecraft mod architecture, romaji table,
+   chat formatting, dictionary commands, and Google CGI API integration.
+
+2. mitsume-v1 & mitsume-engine
+   Author: sizumita
+   Repository: https://huggingface.co/sizumita/mitsume-v1-xsmall
+   (and mitsume-v1-nano, mitsume-v1-small, mitsume-v1-medium)
+   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+   HoshiChat's Pure Java Mitsume engine implementation references the file
+   formats, vocabulary, and architecture of mitsume-engine and loads the
+   mitsume-v1 model weights and dictionaries on demand.
+
+3. Mozc Dictionary Data (referenced/derived via mitsume-v1 dictionaries)
+   Project: Mozc (https://github.com/google/mozc)
+   License: BSD-3-Clause License (https://opensource.org/licenses/BSD-3-Clause)
+   Copyright (c) 2010-2026, Google Inc. All rights reserved.
+
+4. SudachiDict (referenced/derived via mitsume-v1 dictionaries)
+   Project: WorksApplications/SudachiDict
+   (https://github.com/WorksApplications/SudachiDict)
+   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+5. Unicode Character Database & Emoji Annotations
+   Project: Unicode, Inc. (https://www.unicode.org/)
+   License: Unicode License v3 (https://www.unicode.org/license.txt)
+
+6. zenz-v3.5-xsmall
+   Author: Keita Miwa (azooKey)
+   Repository: https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall
+   License: Creative Commons Attribution-ShareAlike 4.0 International
+   (CC-BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/)
+   Model weights and tokenizer files are downloaded on demand and remain under
+   CC-BY-SA 4.0. Any redistribution of the downloaded weights must preserve
+   attribution and the CC-BY-SA 4.0 license notice.

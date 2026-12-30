@@ -1,50 +1,48 @@
-[Modrinth](https://modrinth.com/mod/tsuki-chat) | [CurseForge](https://www.curseforge.com/minecraft/mc-mods/tsuki-chat) | [GitHub](https://github.com/Meatwo310/tsuki-chat/)
+[GitHub](https://github.com/motchii709/hoshichat) | [Issues](https://github.com/motchii709/hoshichat/issues)
 
-# Tsuki Chat
+# HoshiChat
 
-A server-side MOD that converts Romaji to Japanese in chat. Highly inspired by the LunaChat plugin.  
-チャットに送信されたローマ字を自動的に日本語に変換するサーバーサイドのMOD。LunaChatに強く影響されています。
+> Based on [Tsuki Chat](https://github.com/Meatwo310/tsuki-chat) by **Meatwo310** (MIT License).
 
-![banner](https://github.com/Meatwo310/tsuki-chat/assets/72017364/bf0137b5-94d6-4a6f-8a58-7549dda8d4b0)
+A server-side Minecraft mod that converts Romaji to Japanese in chat, forked from Tsuki Chat and extended with Pure Java on-demand neural IME engine architecture (**Mitsume v1** / **Zenz v3.5**).  
+チャットに送信されたローマ字を自動的に日本語に変換するサーバーサイド Mod です。Meatwo310 氏による [Tsuki Chat](https://github.com/Meatwo310/tsuki-chat) をフォークし、Pure Java のオンデマンド・ニューラル IME 基盤（**Mitsume v1** / **Zenz v3.5**）を追加する開発を行っています。
 
-## Features
+## Supported Versions / 対応バージョン
+
+- Minecraft `1.20.1` — Forge (Java 17)
+- Minecraft `26.1.2` — NeoForge (Java 25)
+
+## Features / 機能
+
 ### en_us
 
-- Converts Romaji sent in chat to Hiragana and transliterate to Japanese using Google CGI API.
-- Replaces `&` with `§`. Interpret basic markdown.
-- Ignore messages that already contain Japanese or begin with a configurable prefix.
-- Use `/tsukichat` to toggle personal settings.
-- Edit config to fine-tune the features.
+- Converts Romaji sent in chat to Hiragana and transliterates to Japanese (Google CGI API, plus Pure Java neural IME engine modules under active development).
+- Pure Java multi-module engine architecture (`engine/api`, `engine/safetensors`, `engine/mitsume`, `engine/zenz`) with zero native/JNI dependencies.
+- Model weights and dictionaries are **not** bundled in the JAR; they are downloaded on demand into `config/hoshichat/models/`.
+- Replaces `&` with `§` and interprets basic markdown.
+- Ignores messages that already contain Japanese or begin with a configurable prefix.
+- Use `/hoshichat` to toggle personal settings and manage dictionaries.
+- Edit config to fine-tune conversion behavior, ignore tags (`hoshichat_no_romaji`, `hoshichat_ignore`), and server dictionary entries.
 
 ### ja_jp
 
-- 送信されたローマ字をひらがなに変換し、Google CGI APIを用いて非同期で日本語に変換します。
-- `&`を`§`に置き換えます。また、簡単なMarkdownを解釈します。
-- 既に日本語を含むメッセージや、設定したプレフィックスで始まるメッセージを無視します。
-- `/tsukichat`で個人設定を切り替えます。
-- コンフィグで機能を微調整できます。
+- 送信されたローマ字をひらがなに変換し、日本語に変換します（既存 Google CGI API に加え、Pure Java ニューラル IME エンジン基盤を実装中）。
+- ネイティブライブラリ / JNI 不使用の Pure Java マルチモジュール構成（`engine/api`, `engine/safetensors`, `engine/mitsume`, `engine/zenz`）。
+- モデル重み・辞書は Mod JAR に同梱せず、`config/hoshichat/models/` へオンデマンド取得します。
+- `&` を `§` に置き換え、簡単な Markdown を解釈します。
+- 既に日本語を含むメッセージや設定したプレフィックスで始まるメッセージを無視します。
+- `/hoshichat` で個人設定の切替や辞書管理を行えます。
+- コンフィグで動作・無視タグ（`hoshichat_no_romaji`, `hoshichat_ignore`）・サーバー辞書を調整できます。
 
-## Images
-![image](https://github.com/Meatwo310/tsuki-chat/assets/72017364/e1504aca-d139-4476-aca2-4578cbccdf58)
-![image](https://github.com/Meatwo310/tsuki-chat/assets/72017364/723c4b15-985a-45be-bc78-83fc5a4792d7)
-![image](https://github.com/Meatwo310/tsuki-chat/assets/72017364/f9937988-58c9-4eb2-a5cd-910993d631c1)
-![image](https://github.com/Meatwo310/tsuki-chat/assets/72017364/1121273f-86e2-416e-a3d2-a93bbde03209)
-![image](https://github.com/Meatwo310/tsuki-chat/assets/72017364/8b8e04d1-5626-4a13-a6d3-8e4c7b7fa927)
-![image](https://github.com/Meatwo310/tsuki-chat/assets/72017364/5b302a01-3f36-4cdb-8fbe-79020de9a844)
-![image](https://github.com/Meatwo310/tsuki-chat/assets/72017364/ddf0d9fc-770b-48dd-abbf-4c517419443b)
+## Credits & Licenses / クレジットとライセンス
 
-## Mohist Compatibility
-See: https://github.com/Meatwo310/tsuki-chat/blob/main/mohist-compat.md
+- **Original Mod**: [Tsuki Chat](https://github.com/Meatwo310/tsuki-chat) by **Meatwo310** — MIT License
+- **Mitsume v1 & mitsume-engine**: [sizumita/mitsume-v1-xsmall](https://huggingface.co/sizumita/mitsume-v1-xsmall) by **sizumita** — Apache-2.0
+  - Includes dictionary attributions for **Mozc** (BSD-3-Clause), **SudachiDict** (Apache-2.0), and **Unicode** (Unicode License v3)
+- **Zenz v3.5**: [Miwa-Keita/zenz-v3.5-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall) by **Keita Miwa (azooKey)** — CC-BY-SA 4.0
 
-## Technical Information
-This is a server-side mod, so you only need to put this on the server. 
-This mod will work in the single player world if you put this in the client.
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full license texts and attributions.
 
-This project is released under the MIT License.  
+## Upstream Mohist Compatibility Note
 
-You are free to add this mod to your Modrinth/CurseForge modpack.
-You can also use the jar file directly if you give credit.
-
-The project is split into branches.
-The `main` branch has some metafiles.
-The `${MODLOADER}-${VERSION}` branch contains the source code of this mod.
+For legacy 1.20.1 Mohist guidance from upstream Tsuki Chat, see: https://github.com/Meatwo310/tsuki-chat/blob/main/mohist-compat.md
