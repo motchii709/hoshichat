@@ -71,7 +71,7 @@ public final class TensorOpsProvider {
             }
             Object instance = cls.getDeclaredConstructor().newInstance();
             return (TensorOps) instance;
-        } catch (ClassNotFoundException | LinkageError | ReflectiveOperationException | RuntimeException ignored) {
+        } catch (LinkageError | ReflectiveOperationException | RuntimeException ignored) {
             return null;
         }
     }
