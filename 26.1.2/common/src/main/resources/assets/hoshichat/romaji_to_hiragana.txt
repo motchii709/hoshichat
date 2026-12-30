@@ -125,6 +125,16 @@ wu:う
 we:うぇ
 wo:を
 nn:ん
+nna:ん:-2
+nni:ん:-2
+nnu:ん:-2
+nne:ん:-2
+nno:ん:-2
+nnya:ん:-3
+nnyi:ん:-3
+nnyu:ん:-3
+nnye:ん:-3
+nnyo:ん:-3
 n':ん
 tsu:つ
 xka:ヵ
