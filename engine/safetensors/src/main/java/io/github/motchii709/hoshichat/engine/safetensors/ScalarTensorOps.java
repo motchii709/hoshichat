@@ -23,8 +23,11 @@ public final class ScalarTensorOps implements TensorOps {
 
     private static final int PARALLEL_MIN_ROWS = 256;
     private static final int PARALLEL_MIN_ROWS_PER_WORKER = 64;
+    private static final long Q8_PARALLEL_MIN_WORK = 65_536L;
+    private static final int Q8_PARALLEL_MIN_ROWS_PER_WORKER = 32;
+    private static final int Q8_GEMM_BM = 16;
     private static final int MAX_PARALLEL_THREADS =
-            Math.max(2, Math.min(Runtime.getRuntime().availableProcessors(), 8));
+            Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 8));
 
     private static final int GEMM_BM = 32;
     private static final int GEMM_BN = 32;
@@ -52,11 +55,21 @@ public final class ScalarTensorOps implements TensorOps {
         Objects.requireNonNull(b, "b");
         checkRange(a.length, aOff, len, "a");
         checkRange(b.length, bOff, len, "b");
-        double sum = 0.0;
-        for (int i = 0; i < len; i++) {
-            sum += (double) a[aOff + i] * (double) b[bOff + i];
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        float s2 = 0.0f;
+        float s3 = 0.0f;
+        int i = 0;
+        for (; i + 3 < len; i += 4) {
+            s0 += a[aOff + i] * b[bOff + i];
+            s1 += a[aOff + i + 1] * b[bOff + i + 1];
+            s2 += a[aOff + i + 2] * b[bOff + i + 2];
+            s3 += a[aOff + i + 3] * b[bOff + i + 3];
         }
-        return (float) sum;
+        for (; i < len; i++) {
+            s0 += a[aOff + i] * b[bOff + i];
+        }
+        return (s0 + s1) + (s2 + s3);
     }
 
     @Override
@@ -81,35 +94,35 @@ public final class ScalarTensorOps implements TensorOps {
             int o1 = o0 + cols;
             int o2 = o1 + cols;
             int o3 = o2 + cols;
-            double s0 = 0.0;
-            double s1 = 0.0;
-            double s2 = 0.0;
-            double s3 = 0.0;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
             for (int c = 0; c < cols; c++) {
-                double xv = x[c];
-                s0 += (double) HalfFloat.bf16ToFloat(weightsBf16[o0 + c]) * xv;
-                s1 += (double) HalfFloat.bf16ToFloat(weightsBf16[o1 + c]) * xv;
-                s2 += (double) HalfFloat.bf16ToFloat(weightsBf16[o2 + c]) * xv;
-                s3 += (double) HalfFloat.bf16ToFloat(weightsBf16[o3 + c]) * xv;
+                float xv = x[c];
+                s0 += HalfFloat.bf16ToFloat(weightsBf16[o0 + c]) * xv;
+                s1 += HalfFloat.bf16ToFloat(weightsBf16[o1 + c]) * xv;
+                s2 += HalfFloat.bf16ToFloat(weightsBf16[o2 + c]) * xv;
+                s3 += HalfFloat.bf16ToFloat(weightsBf16[o3 + c]) * xv;
             }
-            out[r] = (float) s0;
-            out[r + 1] = (float) s1;
-            out[r + 2] = (float) s2;
-            out[r + 3] = (float) s3;
+            out[r] = s0;
+            out[r + 1] = s1;
+            out[r + 2] = s2;
+            out[r + 3] = s3;
         }
         for (; r < rows; r++) {
             int rowOff = r * cols;
-            double s0 = 0.0;
-            double s1 = 0.0;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
             int c = 0;
             for (; c + 1 < cols; c += 2) {
-                s0 += (double) HalfFloat.bf16ToFloat(weightsBf16[rowOff + c]) * (double) x[c];
-                s1 += (double) HalfFloat.bf16ToFloat(weightsBf16[rowOff + c + 1]) * (double) x[c + 1];
+                s0 += HalfFloat.bf16ToFloat(weightsBf16[rowOff + c]) * x[c];
+                s1 += HalfFloat.bf16ToFloat(weightsBf16[rowOff + c + 1]) * x[c + 1];
             }
             if (c < cols) {
-                s0 += (double) HalfFloat.bf16ToFloat(weightsBf16[rowOff + c]) * (double) x[c];
+                s0 += HalfFloat.bf16ToFloat(weightsBf16[rowOff + c]) * x[c];
             }
-            out[r] = (float) (s0 + s1);
+            out[r] = s0 + s1;
         }
     }
 
@@ -126,35 +139,35 @@ public final class ScalarTensorOps implements TensorOps {
             int o1 = o0 + cols;
             int o2 = o1 + cols;
             int o3 = o2 + cols;
-            double s0 = 0.0;
-            double s1 = 0.0;
-            double s2 = 0.0;
-            double s3 = 0.0;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
             for (int c = 0; c < cols; c++) {
-                double xv = x[c];
-                s0 += (double) HalfFloat.fp16ToFloatLut(weightsFp16[o0 + c]) * xv;
-                s1 += (double) HalfFloat.fp16ToFloatLut(weightsFp16[o1 + c]) * xv;
-                s2 += (double) HalfFloat.fp16ToFloatLut(weightsFp16[o2 + c]) * xv;
-                s3 += (double) HalfFloat.fp16ToFloatLut(weightsFp16[o3 + c]) * xv;
+                float xv = x[c];
+                s0 += HalfFloat.fp16ToFloatLut(weightsFp16[o0 + c]) * xv;
+                s1 += HalfFloat.fp16ToFloatLut(weightsFp16[o1 + c]) * xv;
+                s2 += HalfFloat.fp16ToFloatLut(weightsFp16[o2 + c]) * xv;
+                s3 += HalfFloat.fp16ToFloatLut(weightsFp16[o3 + c]) * xv;
             }
-            out[r] = (float) s0;
-            out[r + 1] = (float) s1;
-            out[r + 2] = (float) s2;
-            out[r + 3] = (float) s3;
+            out[r] = s0;
+            out[r + 1] = s1;
+            out[r + 2] = s2;
+            out[r + 3] = s3;
         }
         for (; r < rows; r++) {
             int rowOff = r * cols;
-            double s0 = 0.0;
-            double s1 = 0.0;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
             int c = 0;
             for (; c + 1 < cols; c += 2) {
-                s0 += (double) HalfFloat.fp16ToFloatLut(weightsFp16[rowOff + c]) * (double) x[c];
-                s1 += (double) HalfFloat.fp16ToFloatLut(weightsFp16[rowOff + c + 1]) * (double) x[c + 1];
+                s0 += HalfFloat.fp16ToFloatLut(weightsFp16[rowOff + c]) * x[c];
+                s1 += HalfFloat.fp16ToFloatLut(weightsFp16[rowOff + c + 1]) * x[c + 1];
             }
             if (c < cols) {
-                s0 += (double) HalfFloat.fp16ToFloatLut(weightsFp16[rowOff + c]) * (double) x[c];
+                s0 += HalfFloat.fp16ToFloatLut(weightsFp16[rowOff + c]) * x[c];
             }
-            out[r] = (float) (s0 + s1);
+            out[r] = s0 + s1;
         }
     }
 
@@ -243,7 +256,7 @@ public final class ScalarTensorOps implements TensorOps {
             return;
         }
 
-        double[] tile = new double[Math.min(m, GEMM_BM) * Math.min(n, GEMM_BN)];
+        float[] tile = new float[Math.min(m, GEMM_BM) * Math.min(n, GEMM_BN)];
         for (int mi = 0; mi < m; mi += GEMM_BM) {
             int mEnd = Math.min(mi + GEMM_BM, m);
             int tileM = mEnd - mi;
@@ -251,28 +264,51 @@ public final class ScalarTensorOps implements TensorOps {
                 int nEnd = Math.min(ni + GEMM_BN, n);
                 int tileN = nEnd - ni;
                 int tileLen = tileM * tileN;
-                Arrays.fill(tile, 0, tileLen, 0.0);
+                Arrays.fill(tile, 0, tileLen, 0.0f);
 
                 for (int ki = 0; ki < k; ki += GEMM_BK) {
                     int kEnd = Math.min(ki + GEMM_BK, k);
                     for (int i = mi; i < mEnd; i++) {
                         int aRowOff = i * k;
                         int tRowOff = (i - mi) * tileN;
-                        for (int j = ni; j < nEnd; j++) {
+                        int j = ni;
+                        for (; j + 3 < nEnd; j += 4) {
+                            int b0 = j * k;
+                            int b1 = b0 + k;
+                            int b2 = b1 + k;
+                            int b3 = b2 + k;
+                            float s0 = 0.0f;
+                            float s1 = 0.0f;
+                            float s2 = 0.0f;
+                            float s3 = 0.0f;
+                            for (int c = ki; c < kEnd; c++) {
+                                float av = a[aRowOff + c];
+                                s0 += av * bTransposed[b0 + c];
+                                s1 += av * bTransposed[b1 + c];
+                                s2 += av * bTransposed[b2 + c];
+                                s3 += av * bTransposed[b3 + c];
+                            }
+                            int tj = tRowOff + (j - ni);
+                            tile[tj] += s0;
+                            tile[tj + 1] += s1;
+                            tile[tj + 2] += s2;
+                            tile[tj + 3] += s3;
+                        }
+                        for (; j < nEnd; j++) {
                             int bRowOff = j * k;
-                            double s0 = 0.0;
-                            double s1 = 0.0;
-                            double s2 = 0.0;
-                            double s3 = 0.0;
+                            float s0 = 0.0f;
+                            float s1 = 0.0f;
+                            float s2 = 0.0f;
+                            float s3 = 0.0f;
                             int c = ki;
                             for (; c + 3 < kEnd; c += 4) {
-                                s0 += (double) a[aRowOff + c] * (double) bTransposed[bRowOff + c];
-                                s1 += (double) a[aRowOff + c + 1] * (double) bTransposed[bRowOff + c + 1];
-                                s2 += (double) a[aRowOff + c + 2] * (double) bTransposed[bRowOff + c + 2];
-                                s3 += (double) a[aRowOff + c + 3] * (double) bTransposed[bRowOff + c + 3];
+                                s0 += a[aRowOff + c] * bTransposed[bRowOff + c];
+                                s1 += a[aRowOff + c + 1] * bTransposed[bRowOff + c + 1];
+                                s2 += a[aRowOff + c + 2] * bTransposed[bRowOff + c + 2];
+                                s3 += a[aRowOff + c + 3] * bTransposed[bRowOff + c + 3];
                             }
                             for (; c < kEnd; c++) {
-                                s0 += (double) a[aRowOff + c] * (double) bTransposed[bRowOff + c];
+                                s0 += a[aRowOff + c] * bTransposed[bRowOff + c];
                             }
                             tile[tRowOff + (j - ni)] += (s0 + s1) + (s2 + s3);
                         }
@@ -282,12 +318,184 @@ public final class ScalarTensorOps implements TensorOps {
                 for (int i = mi; i < mEnd; i++) {
                     int outRowOff = i * n + ni;
                     int tRowOff = (i - mi) * tileN;
-                    for (int j = 0; j < tileN; j++) {
-                        out[outRowOff + j] = (float) tile[tRowOff + j];
-                    }
+                    System.arraycopy(tile, tRowOff, out, outRowOff, tileN);
                 }
             }
         }
+    }
+
+    @Override
+    public void matvecQ8(Q8Matrix weights, float[] x, float[] out) {
+        Objects.requireNonNull(weights, "weights");
+        Objects.requireNonNull(x, "x");
+        Objects.requireNonNull(out, "out");
+        int rows = weights.rows();
+        int cols = weights.cols();
+        if (x.length < cols) {
+            throw new IllegalArgumentException("x length " + x.length + " < cols " + cols);
+        }
+        if (out.length < rows) {
+            throw new IllegalArgumentException("out length " + out.length + " < rows " + rows);
+        }
+        if (rows == 0) {
+            return;
+        }
+        if (cols == 0) {
+            Arrays.fill(out, 0, rows, 0.0f);
+            return;
+        }
+        byte[] qX = new byte[cols];
+        float xScale = Q8Matrix.quantizeVector(x, 0, cols, qX, 0);
+        if (xScale == 0.0f) {
+            Arrays.fill(out, 0, rows, 0.0f);
+            return;
+        }
+        matvecQ8Range(weights.data(), weights.scales(), cols, qX, xScale, out, 0, rows);
+    }
+
+    @Override
+    public void matvecQ8Parallel(Q8Matrix weights, float[] x, float[] out, int threads) {
+        Objects.requireNonNull(weights, "weights");
+        Objects.requireNonNull(x, "x");
+        Objects.requireNonNull(out, "out");
+        int rows = weights.rows();
+        int cols = weights.cols();
+        if (x.length < cols) {
+            throw new IllegalArgumentException("x length " + x.length + " < cols " + cols);
+        }
+        if (out.length < rows) {
+            throw new IllegalArgumentException("out length " + out.length + " < rows " + rows);
+        }
+        if (rows == 0) {
+            return;
+        }
+        if (cols == 0) {
+            Arrays.fill(out, 0, rows, 0.0f);
+            return;
+        }
+        byte[] qX = new byte[cols];
+        float xScale = Q8Matrix.quantizeVector(x, 0, cols, qX, 0);
+        if (xScale == 0.0f) {
+            Arrays.fill(out, 0, rows, 0.0f);
+            return;
+        }
+
+        byte[] wData = weights.data();
+        float[] wScales = weights.scales();
+        long work = (long) rows * (long) cols;
+        int workers = work < Q8_PARALLEL_MIN_WORK
+                ? 1
+                : resolveQ8Workers(threads, rows, Q8_PARALLEL_MIN_ROWS_PER_WORKER);
+        if (workers <= 1) {
+            matvecQ8Range(wData, wScales, cols, qX, xScale, out, 0, rows);
+            return;
+        }
+
+        ForkJoinPool pool = getOrCreatePool();
+        int stripeChunk = Math.max(4, ((rows + workers - 1) / workers + 3) & ~3);
+        int stripeCount = (rows + stripeChunk - 1) / stripeChunk;
+        List<ForkJoinTask<?>> tasks = new ArrayList<>(Math.max(0, stripeCount - 1));
+        for (int s = 1; s < stripeCount; s++) {
+            int start = s * stripeChunk;
+            int end = Math.min(start + stripeChunk, rows);
+            tasks.add(pool.submit(() -> matvecQ8Range(wData, wScales, cols, qX, xScale, out, start, end)));
+        }
+
+        int firstEnd = Math.min(stripeChunk, rows);
+        runWithJoin(tasks, () -> matvecQ8Range(wData, wScales, cols, qX, xScale, out, 0, firstEnd));
+    }
+
+    @Override
+    public void gemmQ8(float[] a, int m, int k, Q8Matrix bTransposed, float[] out) {
+        Objects.requireNonNull(a, "a");
+        Objects.requireNonNull(bTransposed, "bTransposed");
+        Objects.requireNonNull(out, "out");
+        int n = validateGemmQ8Args(a, m, k, bTransposed, out);
+        if (m == 0 || n == 0) {
+            return;
+        }
+        if (k == 0) {
+            Arrays.fill(out, 0, m * n, 0.0f);
+            return;
+        }
+        byte[] qA = new byte[m * k];
+        float[] aScales = new float[m];
+        for (int i = 0; i < m; i++) {
+            int off = i * k;
+            aScales[i] = Q8Matrix.quantizeVector(a, off, k, qA, off);
+        }
+        gemmQ8Tile(qA, aScales, k, bTransposed.data(), bTransposed.scales(), n, out, 0, m, 0, n);
+    }
+
+    @Override
+    public void gemmQ8Parallel(float[] a, int m, int k, Q8Matrix bTransposed, float[] out, int threads) {
+        Objects.requireNonNull(a, "a");
+        Objects.requireNonNull(bTransposed, "bTransposed");
+        Objects.requireNonNull(out, "out");
+        int n = validateGemmQ8Args(a, m, k, bTransposed, out);
+        if (m == 0 || n == 0) {
+            return;
+        }
+        if (k == 0) {
+            Arrays.fill(out, 0, m * n, 0.0f);
+            return;
+        }
+
+        byte[] qA = new byte[m * k];
+        float[] aScales = new float[m];
+        for (int i = 0; i < m; i++) {
+            int off = i * k;
+            aScales[i] = Q8Matrix.quantizeVector(a, off, k, qA, off);
+        }
+
+        byte[] wData = bTransposed.data();
+        float[] wScales = bTransposed.scales();
+        long work = (long) m * (long) n * (long) k;
+        int requested = (threads <= 0) ? MAX_PARALLEL_THREADS : Math.min(threads, MAX_PARALLEL_THREADS);
+        if (work < Q8_PARALLEL_MIN_WORK || requested <= 1) {
+            gemmQ8Tile(qA, aScales, k, wData, wScales, n, out, 0, m, 0, n);
+            return;
+        }
+
+        // Partition into disjoint (mTile, nTile) slices when m >= 4 so both wide and tall GEMMs scale.
+        int mStripes = (m >= 4 && n < requested * 16) ? Math.min(requested, Math.max(1, m / 2)) : 1;
+        int nWorkersTarget = Math.max(1, requested / mStripes);
+        int nChunk = (n >= 4)
+                ? Math.max(4, ((n + nWorkersTarget - 1) / nWorkersTarget + 3) & ~3)
+                : n;
+        int nStripes = (n + nChunk - 1) / nChunk;
+        int mChunk = (m + mStripes - 1) / mStripes;
+        int totalTasks = mStripes * nStripes;
+        if (totalTasks <= 1) {
+            gemmQ8Tile(qA, aScales, k, wData, wScales, n, out, 0, m, 0, n);
+            return;
+        }
+
+        ForkJoinPool pool = getOrCreatePool();
+        List<ForkJoinTask<?>> tasks = new ArrayList<>(totalTasks - 1);
+        int firstMEnd = Math.min(mChunk, m);
+        int firstNEnd = Math.min(nChunk, n);
+        for (int ms = 0; ms < mStripes; ms++) {
+            int mStart = ms * mChunk;
+            if (mStart >= m) {
+                break;
+            }
+            int mEnd = Math.min(mStart + mChunk, m);
+            for (int ns = 0; ns < nStripes; ns++) {
+                int nStart = ns * nChunk;
+                if (nStart >= n) {
+                    break;
+                }
+                int nEnd = Math.min(nStart + nChunk, n);
+                if (ms == 0 && ns == 0) {
+                    continue;
+                }
+                tasks.add(pool.submit(() -> gemmQ8Tile(
+                        qA, aScales, k, wData, wScales, n, out, mStart, mEnd, nStart, nEnd)));
+            }
+        }
+        runWithJoin(tasks, () -> gemmQ8Tile(
+                qA, aScales, k, wData, wScales, n, out, 0, firstMEnd, 0, firstNEnd));
     }
 
     @Override
@@ -435,35 +643,222 @@ public final class ScalarTensorOps implements TensorOps {
             int o1 = o0 + cols;
             int o2 = o1 + cols;
             int o3 = o2 + cols;
-            double s0 = 0.0;
-            double s1 = 0.0;
-            double s2 = 0.0;
-            double s3 = 0.0;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
             for (int c = 0; c < cols; c++) {
-                double xv = x[c];
-                s0 += (double) weights[o0 + c] * xv;
-                s1 += (double) weights[o1 + c] * xv;
-                s2 += (double) weights[o2 + c] * xv;
-                s3 += (double) weights[o3 + c] * xv;
+                float xv = x[c];
+                s0 += weights[o0 + c] * xv;
+                s1 += weights[o1 + c] * xv;
+                s2 += weights[o2 + c] * xv;
+                s3 += weights[o3 + c] * xv;
             }
-            out[r] = (float) s0;
-            out[r + 1] = (float) s1;
-            out[r + 2] = (float) s2;
-            out[r + 3] = (float) s3;
+            out[r] = s0;
+            out[r + 1] = s1;
+            out[r + 2] = s2;
+            out[r + 3] = s3;
         }
         for (; r < endRow; r++) {
             int rowOff = r * cols;
-            double s0 = 0.0;
-            double s1 = 0.0;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
             int c = 0;
             for (; c + 1 < cols; c += 2) {
-                s0 += (double) weights[rowOff + c] * (double) x[c];
-                s1 += (double) weights[rowOff + c + 1] * (double) x[c + 1];
+                s0 += weights[rowOff + c] * x[c];
+                s1 += weights[rowOff + c + 1] * x[c + 1];
             }
             if (c < cols) {
-                s0 += (double) weights[rowOff + c] * (double) x[c];
+                s0 += weights[rowOff + c] * x[c];
             }
-            out[r] = (float) (s0 + s1);
+            out[r] = s0 + s1;
+        }
+    }
+
+    private static void matvecQ8Range(
+            byte[] wData, float[] wScales, int cols,
+            byte[] qX, float xScale, float[] out, int startRow, int endRow
+    ) {
+        int r = startRow;
+        for (; r + 3 < endRow; r += 4) {
+            int o0 = r * cols;
+            int o1 = o0 + cols;
+            int o2 = o1 + cols;
+            int o3 = o2 + cols;
+            int a0 = 0;
+            int a1 = 0;
+            int a2 = 0;
+            int a3 = 0;
+            for (int c = 0; c < cols; c++) {
+                int xv = qX[c];
+                a0 += wData[o0 + c] * xv;
+                a1 += wData[o1 + c] * xv;
+                a2 += wData[o2 + c] * xv;
+                a3 += wData[o3 + c] * xv;
+            }
+            out[r] = a0 * (wScales[r] * xScale);
+            out[r + 1] = a1 * (wScales[r + 1] * xScale);
+            out[r + 2] = a2 * (wScales[r + 2] * xScale);
+            out[r + 3] = a3 * (wScales[r + 3] * xScale);
+        }
+        for (; r < endRow; r++) {
+            int rowOff = r * cols;
+            int a0 = 0;
+            int a1 = 0;
+            int c = 0;
+            for (; c + 1 < cols; c += 2) {
+                a0 += wData[rowOff + c] * qX[c];
+                a1 += wData[rowOff + c + 1] * qX[c + 1];
+            }
+            if (c < cols) {
+                a0 += wData[rowOff + c] * qX[c];
+            }
+            out[r] = (a0 + a1) * (wScales[r] * xScale);
+        }
+    }
+
+    private static void gemmQ8Tile(
+            byte[] qA, float[] aScales, int k,
+            byte[] wData, float[] wScales, int n,
+            float[] out, int mStart, int mEnd, int nStart, int nEnd
+    ) {
+        // Outer token blocks keep qA warm in L1 while 4x2 micro-kernels reuse wData rows across 2 tokens.
+        for (int mb = mStart; mb < mEnd; mb += Q8_GEMM_BM) {
+            int mbEnd = Math.min(mb + Q8_GEMM_BM, mEnd);
+            int r = nStart;
+            for (; r + 3 < nEnd; r += 4) {
+                int w0 = r * k;
+                int w1 = w0 + k;
+                int w2 = w1 + k;
+                int w3 = w2 + k;
+                float ws0 = wScales[r];
+                float ws1 = wScales[r + 1];
+                float ws2 = wScales[r + 2];
+                float ws3 = wScales[r + 3];
+
+                int i = mb;
+                for (; i + 1 < mbEnd; i += 2) {
+                    int aOff0 = i * k;
+                    int aOff1 = aOff0 + k;
+                    int acc00 = 0, acc01 = 0, acc02 = 0, acc03 = 0;
+                    int acc10 = 0, acc11 = 0, acc12 = 0, acc13 = 0;
+                    for (int c = 0; c < k; c++) {
+                        int x0 = qA[aOff0 + c];
+                        int x1 = qA[aOff1 + c];
+                        int v0 = wData[w0 + c];
+                        int v1 = wData[w1 + c];
+                        int v2 = wData[w2 + c];
+                        int v3 = wData[w3 + c];
+                        acc00 += v0 * x0;
+                        acc01 += v1 * x0;
+                        acc02 += v2 * x0;
+                        acc03 += v3 * x0;
+                        acc10 += v0 * x1;
+                        acc11 += v1 * x1;
+                        acc12 += v2 * x1;
+                        acc13 += v3 * x1;
+                    }
+                    float s0 = aScales[i];
+                    float s1 = aScales[i + 1];
+                    int out0 = i * n + r;
+                    int out1 = out0 + n;
+                    out[out0] = acc00 * (ws0 * s0);
+                    out[out0 + 1] = acc01 * (ws1 * s0);
+                    out[out0 + 2] = acc02 * (ws2 * s0);
+                    out[out0 + 3] = acc03 * (ws3 * s0);
+                    out[out1] = acc10 * (ws0 * s1);
+                    out[out1 + 1] = acc11 * (ws1 * s1);
+                    out[out1 + 2] = acc12 * (ws2 * s1);
+                    out[out1 + 3] = acc13 * (ws3 * s1);
+                }
+                for (; i < mbEnd; i++) {
+                    int aOff0 = i * k;
+                    int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+                    for (int c = 0; c < k; c++) {
+                        int x0 = qA[aOff0 + c];
+                        acc0 += wData[w0 + c] * x0;
+                        acc1 += wData[w1 + c] * x0;
+                        acc2 += wData[w2 + c] * x0;
+                        acc3 += wData[w3 + c] * x0;
+                    }
+                    float s0 = aScales[i];
+                    int out0 = i * n + r;
+                    out[out0] = acc0 * (ws0 * s0);
+                    out[out0 + 1] = acc1 * (ws1 * s0);
+                    out[out0 + 2] = acc2 * (ws2 * s0);
+                    out[out0 + 3] = acc3 * (ws3 * s0);
+                }
+            }
+            for (; r < nEnd; r++) {
+                int w0 = r * k;
+                float ws0 = wScales[r];
+                for (int i = mb; i < mbEnd; i++) {
+                    int aOff0 = i * k;
+                    int acc0 = 0;
+                    int acc1 = 0;
+                    int c = 0;
+                    for (; c + 1 < k; c += 2) {
+                        acc0 += wData[w0 + c] * qA[aOff0 + c];
+                        acc1 += wData[w0 + c + 1] * qA[aOff0 + c + 1];
+                    }
+                    if (c < k) {
+                        acc0 += wData[w0 + c] * qA[aOff0 + c];
+                    }
+                    out[i * n + r] = (acc0 + acc1) * (ws0 * aScales[i]);
+                }
+            }
+        }
+    }
+
+    private static int validateGemmQ8Args(float[] a, int m, int k, Q8Matrix bTransposed, float[] out) {
+        if (m < 0 || k < 0) {
+            throw new IllegalArgumentException("m and k must be non-negative: " + m + ", " + k);
+        }
+        int n = bTransposed.rows();
+        if (bTransposed.cols() != k) {
+            throw new IllegalArgumentException(
+                    "bTransposed cols " + bTransposed.cols() + " != k " + k);
+        }
+        long reqA = (long) m * (long) k;
+        long reqOut = (long) m * (long) n;
+        if (a.length < reqA) {
+            throw new IllegalArgumentException("a length " + a.length + " < m*k " + reqA);
+        }
+        if (out.length < reqOut) {
+            throw new IllegalArgumentException("out length " + out.length + " < m*n " + reqOut);
+        }
+        return n;
+    }
+
+    private static int resolveQ8Workers(int threads, int units, int minUnitsPerWorker) {
+        int requested = (threads <= 0) ? MAX_PARALLEL_THREADS : Math.min(threads, MAX_PARALLEL_THREADS);
+        if (requested <= 1) {
+            return 1;
+        }
+        return Math.min(requested, Math.max(1, units / minUnitsPerWorker));
+    }
+
+    private static void runWithJoin(List<ForkJoinTask<?>> tasks, Runnable localTask) {
+        RuntimeException failure = null;
+        try {
+            localTask.run();
+        } catch (RuntimeException e) {
+            failure = e;
+        } finally {
+            for (ForkJoinTask<?> task : tasks) {
+                try {
+                    task.join();
+                } catch (RuntimeException e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else {
+                        failure.addSuppressed(e);
+                    }
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 

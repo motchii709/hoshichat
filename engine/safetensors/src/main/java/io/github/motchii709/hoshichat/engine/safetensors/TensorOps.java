@@ -194,4 +194,37 @@ public interface TensorOps {
             }
         }
     }
+
+    /**
+     * Computes matrix-vector multiplication {@code out = weights * x} using symmetric INT8
+     * weight/activation quantization ({@link Q8Matrix}).
+     */
+    default void matvecQ8(Q8Matrix weights, float[] x, float[] out) {
+        ScalarTensorOps.INSTANCE.matvecQ8(weights, x, out);
+    }
+
+    /**
+     * Computes {@link #matvecQ8(Q8Matrix, float[], float[])}, optionally parallelizing across
+     * up to {@code threads} workers (or auto-selecting when {@code threads <= 0}) for large matrices.
+     */
+    default void matvecQ8Parallel(Q8Matrix weights, float[] x, float[] out, int threads) {
+        matvecQ8(weights, x, out);
+    }
+
+    /**
+     * Computes matrix-matrix multiplication {@code out = a * bTransposed^T} where
+     * {@code a} is row-major {@code [m, k]}, {@code bTransposed} is an {@code [n, k]}
+     * {@link Q8Matrix}, and {@code out} is row-major {@code [m, n]}.
+     */
+    default void gemmQ8(float[] a, int m, int k, Q8Matrix bTransposed, float[] out) {
+        ScalarTensorOps.INSTANCE.gemmQ8(a, m, k, bTransposed, out);
+    }
+
+    /**
+     * Computes {@link #gemmQ8(float[], int, int, Q8Matrix, float[])}, optionally parallelizing across
+     * up to {@code threads} workers (or auto-selecting when {@code threads <= 0}) for large workloads.
+     */
+    default void gemmQ8Parallel(float[] a, int m, int k, Q8Matrix bTransposed, float[] out, int threads) {
+        gemmQ8(a, m, k, bTransposed, out);
+    }
 }
