@@ -415,7 +415,8 @@ public final class RomajiEnglishSegmenter {
                     if (isLaughter(lower)) {
                         continue;
                     }
-                    if (!shouldAcceptUnregisteredCapitalizedSpan(token, i, j, word, lower, romajiToHiragana)) {
+                    if (!shouldAcceptUnregisteredCapitalizedSpan(
+                            token, i, j, word, lower, dictOverlay, oracle, defaultOracle, romajiToHiragana)) {
                         continue;
                     }
                     boolean internalCamel = hasInternalCamelCase(word);
@@ -434,6 +435,19 @@ public final class RomajiEnglishSegmenter {
             }
         }
 
+        // Once a capitalized English prefix has been chosen, lowercase continuations belong to the
+        // Japanese reading. Continue across internal CamelCase humps first (for example, CreateMod).
+        int forcedJapaneseStart = -1;
+        if (n > 0 && isUppercaseAscii(token.charAt(0)) && isEnglishEdge[0] && nextIdx[0] > 0) {
+            int prefixEnd = nextIdx[0];
+            while (prefixEnd < n && isUppercaseAscii(token.charAt(prefixEnd))
+                    && isEnglishEdge[prefixEnd] && nextIdx[prefixEnd] > prefixEnd) {
+                prefixEnd = nextIdx[prefixEnd];
+            }
+            if (prefixEnd < n && isLowercaseAscii(token.charAt(prefixEnd))) {
+                forcedJapaneseStart = prefixEnd;
+            }
+        }
         // Sweet IME rule: ANY token starting with [A-Z] is unconditionally treated as English.
         // If the Viterbi DP split off an English prefix at index 0 (e.g. Googlehakensaku, CreateModtsukau,
         // Krapfentabetai), keep that split; otherwise keep the entire capitalized token as English.
@@ -444,6 +458,10 @@ public final class RomajiEnglishSegmenter {
 
         int pos = 0;
         while (pos < n) {
+            if (pos == forcedJapaneseStart) {
+                appendSegment(out, false, token.substring(pos), false);
+                break;
+            }
             if (isEnglishEdge[pos] && nextIdx[pos] > pos) {
                 appendSegment(out, true, chosenCanonical[pos], pos > 0);
                 pos = nextIdx[pos];
@@ -618,6 +636,9 @@ public final class RomajiEnglishSegmenter {
             int j,
             String word,
             String lower,
+            DictOverlay dictOverlay,
+            EnglishWordOracle oracle,
+            EnglishWordOracle defaultOracle,
             Function<String, String> romajiToHiragana
     ) {
         if (!isValidLeftBoundary(token, i, romajiToHiragana) || !isValidRightBoundary(token, j)) {
@@ -634,6 +655,10 @@ public final class RomajiEnglishSegmenter {
         }
 
         boolean internalCamel = hasInternalCamelCase(word);
+        if (lookupEnglishCandidate(word, lower, dictOverlay, oracle, defaultOracle) == null
+                && hasKnownEnglishPrefix(token, i, j, dictOverlay, oracle, defaultOracle, romajiToHiragana)) {
+            return false;
+        }
         boolean odd = hasOddRomaji(lower, romajiToHiragana);
 
         // At token start: allow prefix splits (CamelCase or strong odd romaji) to compete in the DP.
@@ -641,7 +666,8 @@ public final class RomajiEnglishSegmenter {
         // unconditionally treated as English by the Sweet IME fallback in segmentAsciiToken.
         if (i == 0) {
             if (j < token.length()) {
-                return internalCamel || hasStrongOddChunk(lower, romajiToHiragana.apply(lower), romajiToHiragana);
+                return internalCamel || (j - i >= 4
+                        && hasStrongOddChunk(lower, romajiToHiragana.apply(lower), romajiToHiragana));
             }
             return false;
         }
@@ -652,6 +678,32 @@ public final class RomajiEnglishSegmenter {
         }
         // Clean mid-token capitalized word ending at token end or before another uppercase hump
         return j == token.length() || isUppercaseAscii(token.charAt(j));
+    }
+
+    private static boolean hasKnownEnglishPrefix(
+            String token,
+            int spanStart,
+            int spanEnd,
+            DictOverlay dictOverlay,
+            EnglishWordOracle oracle,
+            EnglishWordOracle defaultOracle,
+            Function<String, String> romajiToHiragana
+    ) {
+        for (int prefixEnd = spanStart + MIN_INLINE_ENGLISH_LEN; prefixEnd < spanEnd; prefixEnd++) {
+            if (!isValidRightBoundary(token, prefixEnd)) {
+                continue;
+            }
+            String word = token.substring(spanStart, prefixEnd);
+            String lower = word.toLowerCase(Locale.ROOT);
+            CandidateMatch match = lookupEnglishCandidate(word, lower, dictOverlay, oracle, defaultOracle);
+            if (match != null
+                    && (!isAllUppercaseAscii(match.canonical) || ALLOWED_MINECRAFT_ACRONYMS.contains(lower))
+                    && shouldAcceptOracleSpan(
+                    token, spanStart, prefixEnd, word, lower, match, false, romajiToHiragana)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
