@@ -2,6 +2,7 @@ package io.github.motchii709.hoshichat.engine.mitsume.lm;
 
 import io.github.motchii709.hoshichat.engine.mitsume.MitsumeConfig;
 import io.github.motchii709.hoshichat.engine.mitsume.MitsumeVocab;
+import io.github.motchii709.hoshichat.engine.safetensors.Q8Matrix;
 import io.github.motchii709.hoshichat.engine.safetensors.SafeTensorsFile;
 import io.github.motchii709.hoshichat.engine.safetensors.TensorOps;
 import io.github.motchii709.hoshichat.engine.safetensors.TensorOpsProvider;
@@ -14,16 +15,18 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Pure Java forward/reverse DAG-CharLM and exact Prefix-Trie verifier for all four
+ * Optimized Pure Java forward/reverse DAG-CharLM and exact Prefix-Trie verifier for all four
  * {@code mitsume-v1} variants ({@code nano}, {@code xsmall}, {@code small}, {@code medium}).
  *
- * <p>Uses {@link TensorOpsProvider#get()} for dot products, dense matvecs, residual adds, norms,
- * and softmax, and matches the upstream NeoX RoPE, GQA, RMSNorm/LayerNorm, and SwiGLU/GELU-erf
- * kernels in {@code mitsume-ggml/cpp/ggml_charlm.cpp}.
+ * <p>Executes batched Q8×Q8 GEMMs ({@link TensorOps#gemmQ8Parallel}) over flat contiguous buffers,
+ * precomputed NeoX RoPE {@code cos}/{@code sin} tables, vectorized {@code siluMulInPlace} /
+ * {@code geluErfInPlace}, and a deduplicated batched vocab head across unique {@code qRows}.
+ * On {@code nano} 2-band adaptive embeddings, evaluates head and factored tail logits directly
+ * without expanding the full {@code [vocab, dModel]} matrix.
  */
 public final class CharLmRunner implements CharLmBackend {
     private static final double ROPE_BASE = 10000.0;
-    private static final float INV_SQRT2 = 0.7071067811865475f;
+    private static final int DEFAULT_MAX_THREADS = 4;
 
     private final CharLmWeights fwd;
     private final CharLmWeights rev; // null if forward-only; == fwd for shared bidirectional
@@ -33,6 +36,11 @@ public final class CharLmRunner implements CharLmBackend {
     private final int revMaxContext;
     private final int revBos;
     private final TensorOps ops;
+    private final int threads;
+    private final float[] fwdRopeCos;
+    private final float[] fwdRopeSin;
+    private final float[] revRopeCos;
+    private final float[] revRopeSin;
 
     public CharLmRunner(
             CharLmWeights fwd,
@@ -43,7 +51,7 @@ public final class CharLmRunner implements CharLmBackend {
             int revMaxContext,
             int revBos) {
         this(fwd, rev, config, new DagLmPlan.VocabAdapter(vocab), maxContext, revMaxContext, revBos,
-                TensorOpsProvider.get());
+                TensorOpsProvider.get(), 0);
     }
 
     public CharLmRunner(
@@ -55,6 +63,19 @@ public final class CharLmRunner implements CharLmBackend {
             int revMaxContext,
             int revBos,
             TensorOps ops) {
+        this(fwd, rev, config, vocab, maxContext, revMaxContext, revBos, ops, 0);
+    }
+
+    public CharLmRunner(
+            CharLmWeights fwd,
+            CharLmWeights rev,
+            MitsumeConfig config,
+            DagLmPlan.VocabAdapter vocab,
+            int maxContext,
+            int revMaxContext,
+            int revBos,
+            TensorOps ops,
+            int threads) {
         this.fwd = Objects.requireNonNull(fwd, "fwd");
         this.rev = rev;
         this.config = config;
@@ -63,13 +84,38 @@ public final class CharLmRunner implements CharLmBackend {
         this.revMaxContext = revMaxContext;
         this.revBos = revBos;
         this.ops = Objects.requireNonNull(ops, "ops");
+        this.threads = resolveThreads(threads);
+
+        int fwdHalf = fwd.headDim() / 2;
+        float[][] fwdRope = buildRopeTables(DagLmPlan.MAX_POSITION, fwd.headDim());
+        this.fwdRopeCos = fwdRope[0];
+        this.fwdRopeSin = fwdRope[1];
+        if (rev == null) {
+            this.revRopeCos = null;
+            this.revRopeSin = null;
+        } else if (rev.headDim() / 2 == fwdHalf && rev.headDim() == fwd.headDim()) {
+            this.revRopeCos = fwdRopeCos;
+            this.revRopeSin = fwdRopeSin;
+        } else {
+            float[][] revRope = buildRopeTables(DagLmPlan.MAX_POSITION, rev.headDim());
+            this.revRopeCos = revRope[0];
+            this.revRopeSin = revRope[1];
+        }
     }
 
     /**
-     * Loads a {@link CharLmRunner} from {@code sf} according to {@code config.lm()}.
-     * Returns {@code null} when {@code config.lm()} is absent (Pruner/CRF-only mode).
+     * Loads a {@link CharLmRunner} from {@code sf} according to {@code config.lm()} using auto
+     * thread selection (up to 4 threads). Returns {@code null} when {@code config.lm()} is absent.
      */
     public static CharLmRunner load(SafeTensorsFile sf, MitsumeConfig config, MitsumeVocab vocab) {
+        return load(sf, config, vocab, 0);
+    }
+
+    /**
+     * Loads a {@link CharLmRunner} from {@code sf} according to {@code config.lm()} with an
+     * explicit thread count ({@code <= 0} selects auto up to 4 threads).
+     */
+    public static CharLmRunner load(SafeTensorsFile sf, MitsumeConfig config, MitsumeVocab vocab, int threads) {
         Objects.requireNonNull(sf, "sf");
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(vocab, "vocab");
@@ -88,7 +134,7 @@ public final class CharLmRunner implements CharLmBackend {
             int revMaxCtx = sc.revMaxContext() != null ? sc.revMaxContext() : maxCtx;
             int revBos = adapter.resolveRevBos(sc.revBos());
             return new CharLmRunner(shared, bidir ? shared : null, config, adapter, maxCtx, revMaxCtx, revBos,
-                    TensorOpsProvider.get());
+                    TensorOpsProvider.get(), threads);
         }
         if (lmSec.fwd() != null) {
             MitsumeConfig.CharLmConfig fc = lmSec.fwd();
@@ -104,7 +150,7 @@ public final class CharLmRunner implements CharLmBackend {
                 revBos = adapter.resolveRevBos(rc.revBos());
             }
             return new CharLmRunner(fwdW, revW, config, adapter, maxCtx, revMaxCtx, revBos,
-                    TensorOpsProvider.get());
+                    TensorOpsProvider.get(), threads);
         }
         return null;
     }
@@ -123,6 +169,10 @@ public final class CharLmRunner implements CharLmBackend {
 
     public DagLmPlan.VocabAdapter vocabAdapter() {
         return vocab;
+    }
+
+    public int threads() {
+        return threads;
     }
 
     @Override
@@ -170,7 +220,7 @@ public final class CharLmRunner implements CharLmBackend {
         }
         System.arraycopy(dagPos, 0, pos, pLen, mLen);
 
-        return forwardAndGather(fwd, toks, pos, plan.mask(), plan.maskCols(), qRows, qToks);
+        return forwardAndGather(fwd, fwdRopeCos, fwdRopeSin, toks, pos, plan.mask(), plan.maskCols(), qRows, qToks);
     }
 
     /** Evaluates a 1-pass Reverse DAG plan and returns gathered log-probabilities {@code [qRows.length]}. */
@@ -186,7 +236,7 @@ public final class CharLmRunner implements CharLmBackend {
             return new float[qRows.length];
         }
         int seqLen = plan.toks().length;
-        return forwardAndGather(rev, plan.toks(), plan.pos(), plan.mask(), seqLen, qRows, qToks);
+        return forwardAndGather(rev, revRopeCos, revRopeSin, plan.toks(), plan.pos(), plan.mask(), seqLen, qRows, qToks);
     }
 
     /**
@@ -292,7 +342,8 @@ public final class CharLmRunner implements CharLmBackend {
             }
         }
 
-        float[] lp = forwardAndGather(fwd, toks, pos, mask, total, toIntArray(qRows), toIntArray(qToks));
+        float[] lp = forwardAndGather(
+                fwd, fwdRopeCos, fwdRopeSin, toks, pos, mask, total, toIntArray(qRows), toIntArray(qToks));
         for (int i = 0; i < qCand.size(); i++) {
             outSums[qCand.get(i)] += lp[i];
         }
@@ -382,7 +433,8 @@ public final class CharLmRunner implements CharLmBackend {
             }
         }
 
-        float[] lp = forwardAndGather(rev, toks, pos, mask, mLen, toIntArray(qRows), toIntArray(qToks));
+        float[] lp = forwardAndGather(
+                rev, revRopeCos, revRopeSin, toks, pos, mask, mLen, toIntArray(qRows), toIntArray(qToks));
         for (int i = 0; i < qCand.size(); i++) {
             int c = qCand.get(i);
             if (qIsCtx.get(i)) {
@@ -420,6 +472,8 @@ public final class CharLmRunner implements CharLmBackend {
 
     private float[] forwardAndGather(
             CharLmWeights w,
+            float[] ropeCos,
+            float[] ropeSin,
             int[] toks,
             int[] pos,
             float[] mask,
@@ -433,73 +487,90 @@ public final class CharLmRunner implements CharLmBackend {
         int heads = w.heads();
         int kvHeads = w.kvHeads();
         int headDim = w.headDim();
+        int halfHead = headDim / 2;
         int kvDim = kvHeads * headDim;
         int qkvOut = dModel + 2 * kvDim;
         int groupSize = heads / kvHeads;
         float attnScale = (float) (1.0 / Math.sqrt(headDim));
 
-        // 1. Token embeddings [seqLen, dModel]
-        float[][] x = new float[seqLen][dModel];
-        float[] embTable = w.embWeight();
-        float[] embProjIn = w.embProjIn();
-        float[] embScratch = embDim != dModel ? new float[embDim] : null;
+        // 1. Flat contiguous token embeddings [seqLen * dModel]
+        float[] x = new float[seqLen * dModel];
+        Q8Matrix embProjIn = w.embProjIn();
+        float[] embBuf = embProjIn != null ? new float[seqLen * embDim] : x;
+        float[] tailScratch = w.isTwoBandEmbedding() ? new float[w.tailDim()] : null;
+        int fallbackTok = Math.min(Math.max(0, vocab.unkId()), embRows - 1);
         for (int t = 0; t < seqLen; t++) {
             int tok = toks[t];
             if (tok < 0 || tok >= embRows) {
-                tok = Math.min(Math.max(0, vocab.unkId()), embRows - 1);
+                tok = fallbackTok;
             }
-            int srcOff = tok * embDim;
-            if (embProjIn == null) {
-                System.arraycopy(embTable, srcOff, x[t], 0, dModel);
-            } else {
-                System.arraycopy(embTable, srcOff, embScratch, 0, embDim);
-                ops.matvec(embProjIn, dModel, embDim, embScratch, x[t]);
-            }
+            w.lookupEmbeddingRow(tok, embBuf, t * embDim, tailScratch, ops);
+        }
+        if (embProjIn != null) {
+            ops.gemmQ8Parallel(embBuf, seqLen, embDim, embProjIn, x, threads);
         }
 
-        // Reusable activation buffers
-        float[] normBuf = new float[dModel];
-        float[] qkvBuf = new float[qkvOut];
-        float[][] q = new float[seqLen][dModel];
-        float[][] k = new float[seqLen][kvDim];
-        float[][] v = new float[seqLen][kvDim];
-        float[] scores = new float[seqLen];
-        float[] attnOut = new float[dModel];
-        float[] projOut = new float[dModel];
-
-        // 2. Transformer layers
+        // Flat contiguous activation buffers across all tokens
         CharLmWeights.LayerWeights[] blocks = w.blocks();
-        float normEps = w.normEps();
+        int maxFfn = 0;
+        for (CharLmWeights.LayerWeights blk : blocks) {
+            if (blk.ffnDim() > maxFfn) {
+                maxFfn = blk.ffnDim();
+            }
+        }
         boolean useRmsNorm = w.useRmsNorm();
         boolean isSwiGlu = w.isSwiGlu();
+        float normEps = w.normEps();
 
+        float[] normed = new float[seqLen * dModel];
+        float[] qkv = new float[seqLen * qkvOut];
+        float[] attnOut = new float[seqLen * dModel];
+        float[] projOut = new float[seqLen * dModel];
+        float[] ffn1 = new float[seqLen * maxFfn];
+        float[] ffnGate = isSwiGlu ? new float[seqLen * maxFfn] : null;
+        float[] scores = new float[seqLen];
+
+        // 2. Transformer layers (batched Q8 GEMMs + precomputed NeoX RoPE)
         for (CharLmWeights.LayerWeights blk : blocks) {
-            // Compute normalized Q, K, V for all positions and apply NeoX RoPE to Q and K.
+            // Pre-attention norm across all tokens
+            applyNormBatch(x, seqLen, dModel, blk.ln1Weight(), blk.ln1Bias(), normEps, useRmsNorm, normed);
+
+            // Batched QKV projection: [seqLen, dModel] x [qkvOut, dModel]^T -> [seqLen, qkvOut]
+            ops.gemmQ8Parallel(normed, seqLen, dModel, blk.qkvWeight(), qkv, threads);
+
+            // Apply precomputed NeoX RoPE in place directly on Q and K slices of qkv
             for (int t = 0; t < seqLen; t++) {
-                applyNorm(x[t], blk.ln1Weight(), blk.ln1Bias(), normEps, useRmsNorm, normBuf);
-                ops.matvec(blk.qkvWeight(), qkvOut, dModel, normBuf, qkvBuf);
-                System.arraycopy(qkvBuf, 0, q[t], 0, dModel);
-                System.arraycopy(qkvBuf, dModel, k[t], 0, kvDim);
-                System.arraycopy(qkvBuf, dModel + kvDim, v[t], 0, kvDim);
-                applyRopeNeox(q[t], heads, headDim, pos[t]);
-                applyRopeNeox(k[t], kvHeads, headDim, pos[t]);
+                int p = pos[t];
+                if (p < 0) {
+                    p = 0;
+                } else if (p > DagLmPlan.MAX_POSITION) {
+                    p = DagLmPlan.MAX_POSITION;
+                }
+                int ropeOff = p * halfHead;
+                int rowOff = t * qkvOut;
+                applyRopeNeox(qkv, rowOff, heads, headDim, ropeCos, ropeSin, ropeOff);
+                applyRopeNeox(qkv, rowOff + dModel, kvHeads, headDim, ropeCos, ropeSin, ropeOff);
             }
 
-            // Multi-head / GQA attention with soft-bias mask + residual
+            // Multi-head / GQA attention with soft-bias mask directly over flat qkv
+            Arrays.fill(attnOut, 0.0f);
             for (int t = 0; t < seqLen; t++) {
-                Arrays.fill(attnOut, 0.0f);
                 int maskOff = t * maskCols;
+                int tQkvOff = t * qkvOut;
+                int tOutOff = t * dModel;
                 for (int h = 0; h < heads; h++) {
                     int kvh = h / groupSize;
-                    int qOff = h * headDim;
-                    int kvOff = kvh * headDim;
+                    int qOff = tQkvOff + h * headDim;
+                    int kvRel = dModel + kvh * headDim;
+                    int vRel = dModel + kvDim + kvh * headDim;
+                    int outHeadOff = tOutOff + h * headDim;
                     boolean anyFinite = false;
                     for (int c = 0; c < seqLen; c++) {
                         float bias = mask[maskOff + c];
                         if (bias == Float.NEGATIVE_INFINITY) {
                             scores[c] = Float.NEGATIVE_INFINITY;
                         } else {
-                            scores[c] = ops.dot(q[t], qOff, k[c], kvOff, headDim) * attnScale + bias;
+                            scores[c] = ops.dot(qkv, qOff, qkv, c * qkvOut + kvRel, headDim) * attnScale + bias;
                             anyFinite = true;
                         }
                     }
@@ -512,41 +583,35 @@ public final class CharLmRunner implements CharLmBackend {
                         if (prob == 0.0f) {
                             continue;
                         }
-                        float[] vc = v[c];
+                        int vOff = c * qkvOut + vRel;
                         for (int d = 0; d < headDim; d++) {
-                            attnOut[qOff + d] += prob * vc[kvOff + d];
+                            attnOut[outHeadOff + d] += prob * qkv[vOff + d];
                         }
                     }
                 }
-                ops.matvec(blk.projWeight(), dModel, dModel, attnOut, projOut);
-                ops.addInPlace(x[t], projOut, dModel);
             }
 
-            // Pre-norm FFN (SwiGLU or GELU-erf) + residual
+            // Batched attention output projection + residual add
+            ops.gemmQ8Parallel(attnOut, seqLen, dModel, blk.projWeight(), projOut, threads);
+            ops.addInPlace(x, projOut, seqLen * dModel);
+
+            // Pre-FFN norm + batched FFN (SwiGLU or GELU-erf) + residual add
             int ffnDim = blk.ffnDim();
-            float[] fc1Out = new float[ffnDim];
-            float[] gateOut = isSwiGlu ? new float[ffnDim] : null;
-            for (int t = 0; t < seqLen; t++) {
-                applyNorm(x[t], blk.ln2Weight(), blk.ln2Bias(), normEps, useRmsNorm, normBuf);
-                ops.matvec(blk.fc1Weight(), ffnDim, dModel, normBuf, fc1Out);
-                if (isSwiGlu) {
-                    ops.matvec(blk.fcGateWeight(), ffnDim, dModel, normBuf, gateOut);
-                    for (int i = 0; i < ffnDim; i++) {
-                        float g = gateOut[i];
-                        float silu = g / (1.0f + (float) Math.exp(-g));
-                        fc1Out[i] = silu * fc1Out[i];
-                    }
-                } else {
-                    for (int i = 0; i < ffnDim; i++) {
-                        fc1Out[i] = geluErf(fc1Out[i]);
-                    }
-                }
-                ops.matvec(blk.fc2Weight(), dModel, ffnDim, fc1Out, projOut);
-                ops.addInPlace(x[t], projOut, dModel);
+            int ffnTotal = seqLen * ffnDim;
+            applyNormBatch(x, seqLen, dModel, blk.ln2Weight(), blk.ln2Bias(), normEps, useRmsNorm, normed);
+            ops.gemmQ8Parallel(normed, seqLen, dModel, blk.fc1Weight(), ffn1, threads);
+            if (isSwiGlu) {
+                ops.gemmQ8Parallel(normed, seqLen, dModel, blk.fcGateWeight(), ffnGate, threads);
+                ops.siluMulInPlace(ffnGate, ffn1, ffnTotal);
+                ops.gemmQ8Parallel(ffnGate, seqLen, ffnDim, blk.fc2Weight(), projOut, threads);
+            } else {
+                ops.geluErfInPlace(ffn1, ffnTotal);
+                ops.gemmQ8Parallel(ffn1, seqLen, ffnDim, blk.fc2Weight(), projOut, threads);
             }
+            ops.addInPlace(x, projOut, seqLen * dModel);
         }
 
-        // 3. Deduplicate queried rows so each unique state is normalized & projected once.
+        // 3. Deduplicate queried rows and run ONE batched vocab-head GEMM over unique rows.
         int nQueries = qRows.length;
         int[] rowMap = new int[seqLen];
         Arrays.fill(rowMap, -1);
@@ -562,59 +627,181 @@ public final class CharLmRunner implements CharLmBackend {
             localRows[i] = rowMap[r];
         }
 
+        float[] uniqueNormed = new float[uniqueCount * dModel];
+        float[] normW = w.normWeight();
+        float[] normB = w.normBias();
+        for (int u = 0; u < uniqueCount; u++) {
+            applyNormRow(x, uniqueRows[u] * dModel, dModel, normW, normB, normEps, useRmsNorm,
+                    uniqueNormed, u * dModel);
+        }
+
+        Q8Matrix embProjOut = w.embProjOut();
+        float[] headInput;
+        if (embProjOut != null) {
+            headInput = new float[uniqueCount * embDim];
+            ops.gemmQ8Parallel(uniqueNormed, uniqueCount, dModel, embProjOut, headInput, threads);
+        } else {
+            headInput = uniqueNormed;
+        }
+
         int outV = w.outputVocabSize();
-        float[] embProjOut = w.embProjOut();
-        float[] headInput = embProjOut != null ? new float[embDim] : normBuf;
-        float[] logits = new float[outV];
-
-        // Track per-unique-row target tokens so we don't store a giant [U, V] logits matrix.
-        List<List<Integer>> queriesByUnique = new ArrayList<>(uniqueCount);
-        for (int u = 0; u < uniqueCount; u++) {
-            queriesByUnique.add(new ArrayList<>(2));
-        }
-        for (int i = 0; i < nQueries; i++) {
-            queriesByUnique.get(localRows[i]).add(i);
-        }
-
         float[] outLogprobs = new float[nQueries];
-        for (int u = 0; u < uniqueCount; u++) {
-            applyNorm(x[uniqueRows[u]], w.normWeight(), w.normBias(), normEps, useRmsNorm, normBuf);
-            if (embProjOut != null) {
-                ops.matvec(embProjOut, embDim, dModel, normBuf, headInput);
+        if (w.isTwoBandEmbedding()) {
+            // Native 2-band adaptive LM head: avoids full [vocab, dModel] expansion and cuts head MACs ~48%.
+            int cutoff = w.embCutoff();
+            int tailDim = w.tailDim();
+            int headOutV = Math.min(outV, cutoff);
+            int tailOutV = Math.max(0, outV - cutoff);
+            float[] headLogits = new float[uniqueCount * cutoff];
+            ops.gemmQ8Parallel(headInput, uniqueCount, dModel, w.embHead(), headLogits, threads);
+
+            int tailRows = w.embTail().rows();
+            float[] tailLogits = null;
+            if (tailOutV > 0) {
+                float[] tailQueries = new float[uniqueCount * tailDim];
+                ops.gemmQ8Parallel(headInput, uniqueCount, dModel, w.embTailProjT(), tailQueries, threads);
+                tailLogits = new float[uniqueCount * tailRows];
+                ops.gemmQ8Parallel(tailQueries, uniqueCount, tailDim, w.embTail(), tailLogits, threads);
             }
-            ops.matvec(embTable, outV, embDim, headInput, logits);
-            double lse = logSumExp(logits, outV);
-            for (int qi : queriesByUnique.get(u)) {
-                int tok = qToks[qi];
-                if (tok >= 0 && tok < outV) {
-                    outLogprobs[qi] = (float) (logits[tok] - lse);
+
+            double[] rowLse = new double[uniqueCount];
+            for (int u = 0; u < uniqueCount; u++) {
+                rowLse[u] = logSumExpTwoBand(
+                        headLogits, u * cutoff, headOutV,
+                        tailLogits, u * tailRows, tailOutV);
+            }
+            for (int i = 0; i < nQueries; i++) {
+                int u = localRows[i];
+                int tok = qToks[i];
+                double lse = rowLse[u];
+                if (tok >= 0 && tok < headOutV) {
+                    outLogprobs[i] = (float) (headLogits[u * cutoff + tok] - lse);
+                } else if (tok >= headOutV && tok < outV && tailLogits != null) {
+                    outLogprobs[i] = (float) (tailLogits[u * tailRows + (tok - cutoff)] - lse);
                 } else {
-                    outLogprobs[qi] = (float) (-lse);
+                    outLogprobs[i] = (float) (-lse);
+                }
+            }
+        } else {
+            float[] logitsFlat = new float[uniqueCount * embRows];
+            ops.gemmQ8Parallel(headInput, uniqueCount, embDim, w.embWeight(), logitsFlat, threads);
+            double[] rowLse = new double[uniqueCount];
+            for (int u = 0; u < uniqueCount; u++) {
+                rowLse[u] = logSumExp(logitsFlat, u * embRows, outV);
+            }
+            for (int i = 0; i < nQueries; i++) {
+                int u = localRows[i];
+                int tok = qToks[i];
+                double lse = rowLse[u];
+                if (tok >= 0 && tok < outV) {
+                    outLogprobs[i] = (float) (logitsFlat[u * embRows + tok] - lse);
+                } else {
+                    outLogprobs[i] = (float) (-lse);
                 }
             }
         }
         return outLogprobs;
     }
 
-    private void applyNorm(
-            float[] x, float[] weight, float[] bias, float eps, boolean useRmsNorm, float[] out) {
-        if (useRmsNorm) {
-            ops.rmsNorm(x, weight, eps, out);
-        } else {
-            ops.layerNorm(x, weight, bias, eps, out);
+    private static void applyNormBatch(
+            float[] x,
+            int seqLen,
+            int dim,
+            float[] weight,
+            float[] bias,
+            float eps,
+            boolean useRmsNorm,
+            float[] out) {
+        for (int t = 0; t < seqLen; t++) {
+            int off = t * dim;
+            applyNormRow(x, off, dim, weight, bias, eps, useRmsNorm, out, off);
         }
     }
 
-    /** Applies NeoX-style rotary position embedding ({@code GGML_ROPE_TYPE_NEOX}) in place. */
-    private static void applyRopeNeox(float[] vec, int heads, int headDim, int position) {
+    private static void applyNormRow(
+            float[] x,
+            int xOff,
+            int dim,
+            float[] weight,
+            float[] bias,
+            float eps,
+            boolean useRmsNorm,
+            float[] out,
+            int outOff) {
+        if (dim == 0) {
+            return;
+        }
+        if (useRmsNorm) {
+            float sumSq = 0.0f;
+            for (int i = 0; i < dim; i++) {
+                float v = x[xOff + i];
+                sumSq += v * v;
+            }
+            float invRms = (float) (1.0 / Math.sqrt(sumSq / dim + eps));
+            if (weight != null) {
+                for (int i = 0; i < dim; i++) {
+                    out[outOff + i] = x[xOff + i] * invRms * weight[i];
+                }
+            } else {
+                for (int i = 0; i < dim; i++) {
+                    out[outOff + i] = x[xOff + i] * invRms;
+                }
+            }
+        } else {
+            float sum = 0.0f;
+            for (int i = 0; i < dim; i++) {
+                sum += x[xOff + i];
+            }
+            float mean = sum / dim;
+            float varSum = 0.0f;
+            for (int i = 0; i < dim; i++) {
+                float diff = x[xOff + i] - mean;
+                varSum += diff * diff;
+            }
+            float invStd = (float) (1.0 / Math.sqrt(varSum / dim + eps));
+            for (int i = 0; i < dim; i++) {
+                float norm = (x[xOff + i] - mean) * invStd;
+                if (weight != null) {
+                    norm *= weight[i];
+                }
+                if (bias != null) {
+                    norm += bias[i];
+                }
+                out[outOff + i] = norm;
+            }
+        }
+    }
+
+    /** Builds precomputed NeoX RoPE {@code cos}/{@code sin} tables for positions {@code 0..maxPosition}. */
+    private static float[][] buildRopeTables(int maxPosition, int headDim) {
+        int half = headDim / 2;
+        int rows = maxPosition + 1;
+        float[] cos = new float[rows * half];
+        float[] sin = new float[rows * half];
+        double[] invFreqs = new double[half];
+        for (int d = 0; d < half; d++) {
+            invFreqs[d] = Math.pow(ROPE_BASE, (-2.0 * d) / headDim);
+        }
+        for (int p = 0; p < rows; p++) {
+            int off = p * half;
+            for (int d = 0; d < half; d++) {
+                double angle = p * invFreqs[d];
+                cos[off + d] = (float) Math.cos(angle);
+                sin[off + d] = (float) Math.sin(angle);
+            }
+        }
+        return new float[][]{cos, sin};
+    }
+
+    /** Applies NeoX-style rotary position embedding ({@code GGML_ROPE_TYPE_NEOX}) using precomputed tables. */
+    private static void applyRopeNeox(
+            float[] vec, int baseOff, int heads, int headDim, float[] ropeCos, float[] ropeSin, int ropeOff) {
         int half = headDim / 2;
         for (int h = 0; h < heads; h++) {
-            int off = h * headDim;
+            int off = baseOff + h * headDim;
             for (int d = 0; d < half; d++) {
-                double invFreq = Math.pow(ROPE_BASE, (-2.0 * d) / headDim);
-                double angle = position * invFreq;
-                float cos = (float) Math.cos(angle);
-                float sin = (float) Math.sin(angle);
+                float cos = ropeCos[ropeOff + d];
+                float sin = ropeSin[ropeOff + d];
                 float x0 = vec[off + d];
                 float x1 = vec[off + d + half];
                 vec[off + d] = x0 * cos - x1 * sin;
@@ -623,26 +810,12 @@ public final class CharLmRunner implements CharLmBackend {
         }
     }
 
-    /** Exact GELU(erf) using Abramowitz & Stegun 7.1.26 (matches {@code ggml_common.hpp::fast_gelu_erf_f32}). */
-    static float geluErf(float x) {
-        double z = x * INV_SQRT2;
-        double az = Math.abs(z);
-        double t = 1.0 / (1.0 + 0.3275911 * az);
-        double poly = t * (0.254829592
-                + t * (-0.284496736
-                + t * (1.421413741
-                + t * (-1.453152027
-                + t * 1.061405429))));
-        double erfcAz = poly * Math.exp(-az * az);
-        double erfZ = z >= 0.0 ? (1.0 - erfcAz) : (erfcAz - 1.0);
-        return (float) (0.5 * x * (1.0 + erfZ));
-    }
-
-    private static double logSumExp(float[] values, int len) {
+    private static double logSumExp(float[] values, int off, int len) {
         float max = Float.NEGATIVE_INFINITY;
         for (int i = 0; i < len; i++) {
-            if (values[i] > max) {
-                max = values[i];
+            float v = values[off + i];
+            if (v > max) {
+                max = v;
             }
         }
         if (!Float.isFinite(max)) {
@@ -650,9 +823,49 @@ public final class CharLmRunner implements CharLmBackend {
         }
         double sum = 0.0;
         for (int i = 0; i < len; i++) {
-            sum += Math.exp((double) values[i] - (double) max);
+            sum += Math.exp((double) values[off + i] - (double) max);
         }
         return max + Math.log(sum);
+    }
+
+    private static double logSumExpTwoBand(
+            float[] head, int headOff, int headLen,
+            float[] tail, int tailOff, int tailLen) {
+        float max = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < headLen; i++) {
+            float v = head[headOff + i];
+            if (v > max) {
+                max = v;
+            }
+        }
+        if (tail != null) {
+            for (int i = 0; i < tailLen; i++) {
+                float v = tail[tailOff + i];
+                if (v > max) {
+                    max = v;
+                }
+            }
+        }
+        if (!Float.isFinite(max)) {
+            return max;
+        }
+        double sum = 0.0;
+        for (int i = 0; i < headLen; i++) {
+            sum += Math.exp((double) head[headOff + i] - (double) max);
+        }
+        if (tail != null) {
+            for (int i = 0; i < tailLen; i++) {
+                sum += Math.exp((double) tail[tailOff + i] - (double) max);
+            }
+        }
+        return max + Math.log(sum);
+    }
+
+    private static int resolveThreads(int requested) {
+        if (requested > 0) {
+            return requested;
+        }
+        return Math.min(DEFAULT_MAX_THREADS, Math.max(1, Runtime.getRuntime().availableProcessors()));
     }
 
     private static int[] toIntArray(List<Integer> list) {

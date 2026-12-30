@@ -6,6 +6,7 @@ import io.github.motchii709.hoshichat.engine.mitsume.MitsumeVocab;
 import io.github.motchii709.hoshichat.engine.mitsume.model.LatticeEdge;
 import io.github.motchii709.hoshichat.engine.safetensors.HalfFloat;
 import io.github.motchii709.hoshichat.engine.safetensors.SafeTensorsFile;
+import io.github.motchii709.hoshichat.engine.safetensors.TensorOpsProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -126,15 +127,47 @@ class CharLmRunnerTest {
                 assertEquals(uniqueFfnDims[l], runner.fwdWeights().blocks()[l].ffnDim());
             }
 
-            // Check 2-band adaptive tail expansion row 0 (global row embCutoff)
-            float[] emb = runner.fwdWeights().embWeight();
+            assertTrue(runner.fwdWeights().isTwoBandEmbedding());
+            assertNull(runner.fwdWeights().embWeight());
+            assertEquals(embCutoff, runner.fwdWeights().embCutoff());
+            assertEquals(tailDim, runner.fwdWeights().tailDim());
+
+            // Verify attn_map=[0,1,0,1] deduplicates shared Q8Matrix instances across layers
+            CharLmWeights.LayerWeights[] blocks = runner.fwdWeights().blocks();
+            assertSame(blocks[0].qkvWeight(), blocks[2].qkvWeight());
+            assertSame(blocks[0].projWeight(), blocks[2].projWeight());
+            assertSame(blocks[1].qkvWeight(), blocks[3].qkvWeight());
+            assertSame(blocks[1].projWeight(), blocks[3].projWeight());
+            assertNotSame(blocks[0].qkvWeight(), blocks[1].qkvWeight());
+            assertNotSame(blocks[0].fc1Weight(), blocks[2].fc1Weight());
+
+            // estimatedWeightMemoryBytes() must deduplicate shared attention matrices
+            long naiveLayerBytes = 0L;
+            for (CharLmWeights.LayerWeights b : blocks) {
+                naiveLayerBytes += b.qkvWeight().memoryBytes() + b.projWeight().memoryBytes()
+                        + b.fcGateWeight().memoryBytes() + b.fc1Weight().memoryBytes() + b.fc2Weight().memoryBytes();
+            }
+            long expectedLayerBytes = naiveLayerBytes
+                    - blocks[0].qkvWeight().memoryBytes() - blocks[0].projWeight().memoryBytes()
+                    - blocks[1].qkvWeight().memoryBytes() - blocks[1].projWeight().memoryBytes();
+            long embBytes = runner.fwdWeights().embHead().memoryBytes()
+                    + runner.fwdWeights().embTail().memoryBytes()
+                    + runner.fwdWeights().embTailProj().memoryBytes()
+                    + runner.fwdWeights().embTailProjT().memoryBytes();
+            long normBytes = (dModel + 4L * 2L * dModel) * Float.BYTES;
+            assertEquals(expectedLayerBytes + embBytes + normBytes, runner.fwdWeights().estimatedWeightMemoryBytes());
+            assertTrue(runner.fwdWeights().estimatedWeightMemoryBytes() < naiveLayerBytes + embBytes + normBytes);
+
+            // Check 2-band adaptive lookupEmbeddingRow matches tail @ tail_proj^T (within Q8 tolerance)
+            float[] lookedUp = new float[dModel];
+            runner.fwdWeights().lookupEmbeddingRow(embCutoff, lookedUp, 0, new float[tailDim], TensorOpsProvider.get());
             for (int d = 0; d < dModel; d++) {
                 double expected = 0.0;
                 for (int k = 0; k < tailDim; k++) {
                     expected += (double) HalfFloat.fp16ToFloat(HalfFloat.floatToFp16(tailEmb[k]))
                             * (double) HalfFloat.fp16ToFloat(HalfFloat.floatToFp16(tailProj[d * tailDim + k]));
                 }
-                assertEquals((float) expected, emb[embCutoff * dModel + d], 1e-5f);
+                assertEquals((float) expected, lookedUp[d], 0.02f);
             }
 
             LatticeEdge[] edges = {
@@ -148,7 +181,7 @@ class CharLmRunnerTest {
             float[] fOut = runner.evalDagForward(fplan);
             assertEquals(fplan.qRows().length, fOut.length);
             for (float lp : fOut) {
-                assertTrue(Float.isFinite(lp) && lp <= 1e-5f, "Expected finite log-prob <= 0, got " + lp);
+                assertTrue(Float.isFinite(lp) && lp <= 1e-4f, "Expected finite log-prob <= 0, got " + lp);
             }
             DagPotentials pot = fplan.reduce(fOut);
             assertTrue(Float.isFinite(pot.bos()[0]) && Float.isFinite(pot.bos()[1]));
@@ -156,13 +189,46 @@ class CharLmRunnerTest {
             // Exact forward sequence scoring matches batched Prefix-Trie evaluation
             float s1 = runner.scoreExactSequence("か", "漢字変換");
             float s2 = runner.scoreExactSequence("か", "感じ変換");
-            assertTrue(Float.isFinite(s1) && s1 <= 1e-5f);
-            assertTrue(Float.isFinite(s2) && s2 <= 1e-5f);
+            assertTrue(Float.isFinite(s1) && s1 <= 1e-4f);
+            assertTrue(Float.isFinite(s2) && s2 <= 1e-4f);
             DagLmPlan.ExactForwardPlan ef = DagLmPlan.buildExactForward(
                     runner.vocabAdapter(), "か", 16, List.of("漢字変換", "感じ変換"));
             float[] batched = runner.evalExactForward(ef);
-            assertEquals(s1, batched[0], 1e-4f);
-            assertEquals(s2, batched[1], 1e-4f);
+            assertEquals(s1, batched[0], 1e-3f);
+            assertEquals(s2, batched[1], 1e-3f);
+
+            // Multi-threaded runner produces identical outputs to single-threaded runner
+            CharLmRunner threaded = CharLmRunner.load(sf, cfg, vocab, 4);
+            assertEquals(4, threaded.threads());
+            float[] fOutThreaded = threaded.evalDagForward(fplan);
+            for (int i = 0; i < fOut.length; i++) {
+                assertEquals(fOut[i], fOutThreaded[i], 1e-5f);
+            }
+
+            // Duplicate qRows batching matches evaluating each target token individually
+            int[] dupRows = {0, 0, 0, 2, 2};
+            int[] dupToks = {
+                    runner.vocabAdapter().tokenId('漢'),
+                    runner.vocabAdapter().tokenId('字'),
+                    runner.vocabAdapter().tokenId('変'),
+                    runner.vocabAdapter().tokenId('感'),
+                    runner.vocabAdapter().eosId()
+            };
+            DagLmPlan.ForwardPlan dupPlan = new DagLmPlan.ForwardPlan(
+                    fplan.prefixIds(), fplan.dagToks(), fplan.dagPos(),
+                    fplan.maskRows(), fplan.maskCols(), fplan.mask(),
+                    dupRows, dupToks, 3, new int[]{-1, -1, -1}, new int[]{-1, -1, -1},
+                    new int[3], new int[3], new int[0], new int[0], new int[0]);
+            float[] dupOut = runner.evalDagForward(dupPlan);
+            for (int i = 0; i < dupRows.length; i++) {
+                DagLmPlan.ForwardPlan singlePlan = new DagLmPlan.ForwardPlan(
+                        fplan.prefixIds(), fplan.dagToks(), fplan.dagPos(),
+                        fplan.maskRows(), fplan.maskCols(), fplan.mask(),
+                        new int[]{dupRows[i]}, new int[]{dupToks[i]}, 3,
+                        new int[]{-1, -1, -1}, new int[]{-1, -1, -1},
+                        new int[3], new int[3], new int[0], new int[0], new int[0]);
+                assertEquals(runner.evalDagForward(singlePlan)[0], dupOut[i], 1e-4f);
+            }
         }
     }
 
@@ -217,6 +283,19 @@ class CharLmRunnerTest {
             assertFalse(runner.fwdWeights().isSwiGlu());
             assertEquals(revBos, runner.revBos());
             assertEquals(11, runner.fwdWeights().outputVocabSize());
+            assertTrue(runner.fwdWeights().embWeight() != null);
+            assertFalse(runner.fwdWeights().isTwoBandEmbedding());
+            assertEquals(runner.fwdWeights().embWeight().memoryBytes()
+                    + runner.fwdWeights().blocks()[0].qkvWeight().memoryBytes()
+                    + runner.fwdWeights().blocks()[0].projWeight().memoryBytes()
+                    + runner.fwdWeights().blocks()[0].fc1Weight().memoryBytes()
+                    + runner.fwdWeights().blocks()[0].fc2Weight().memoryBytes()
+                    + runner.fwdWeights().blocks()[1].qkvWeight().memoryBytes()
+                    + runner.fwdWeights().blocks()[1].projWeight().memoryBytes()
+                    + runner.fwdWeights().blocks()[1].fc1Weight().memoryBytes()
+                    + runner.fwdWeights().blocks()[1].fc2Weight().memoryBytes()
+                    + (2L * dModel + 2L * 4L * dModel) * Float.BYTES,
+                    runner.fwdWeights().estimatedWeightMemoryBytes());
 
             LatticeEdge[] edges = {
                     new LatticeEdge(0, 3, "漢字", 1000, 0, 0, 0, 1.0f),
@@ -228,14 +307,14 @@ class CharLmRunnerTest {
             DagLmPlan.ForwardPlan fplan = DagLmPlan.buildForward(vocab, "か", 16, edges, attn, 3, pos);
             float[] fOut = runner.evalDagForward(fplan);
             for (float lp : fOut) {
-                assertTrue(Float.isFinite(lp) && lp <= 1e-5f);
+                assertTrue(Float.isFinite(lp) && lp <= 1e-4f);
             }
 
             DagLmPlan.ReversePlan rplan = DagLmPlan.buildReverse(vocab, runner.revBos(), edges, attn, 3, pos);
             float[] rOut = runner.evalDagReverse(rplan);
             assertEquals(rplan.qRows().length, rOut.length);
             for (float lp : rOut) {
-                assertTrue(Float.isFinite(lp) && lp <= 1e-5f);
+                assertTrue(Float.isFinite(lp) && lp <= 1e-4f);
             }
 
             // Batched exact reverse trie matches single-sequence scoring
@@ -245,9 +324,34 @@ class CharLmRunnerTest {
             for (int i = 0; i < 2; i++) {
                 String cand = i == 0 ? "漢字" : "感じ";
                 float single = runner.scoreExactReverseSequence("か", cand);
-                assertTrue(Float.isFinite(rBatch[0][i]) && rBatch[0][i] <= 1e-5f);
-                assertTrue(Float.isFinite(rBatch[1][i]) && rBatch[1][i] <= 1e-5f);
-                assertEquals(single, rBatch[0][i] + rBatch[1][i], 1e-4f);
+                assertTrue(Float.isFinite(rBatch[0][i]) && rBatch[0][i] <= 1e-4f);
+                assertTrue(Float.isFinite(rBatch[1][i]) && rBatch[1][i] <= 1e-4f);
+                assertEquals(single, rBatch[0][i] + rBatch[1][i], 1e-3f);
+            }
+
+            // Deduplicated qRows batching matches individual single-query evaluation
+            int[] dupRows = {0, 0, 1, 1, 1};
+            int[] dupToks = {
+                    runner.vocabAdapter().tokenId('漢'),
+                    runner.vocabAdapter().tokenId('感'),
+                    runner.vocabAdapter().tokenId('字'),
+                    runner.vocabAdapter().tokenId('じ'),
+                    runner.vocabAdapter().eosId()
+            };
+            DagLmPlan.ForwardPlan dupPlan = new DagLmPlan.ForwardPlan(
+                    fplan.prefixIds(), fplan.dagToks(), fplan.dagPos(),
+                    fplan.maskRows(), fplan.maskCols(), fplan.mask(),
+                    dupRows, dupToks, 2, new int[]{-1, -1}, new int[]{-1, -1},
+                    new int[2], new int[2], new int[0], new int[0], new int[0]);
+            float[] dupOut = runner.evalDagForward(dupPlan);
+            for (int i = 0; i < dupRows.length; i++) {
+                DagLmPlan.ForwardPlan singlePlan = new DagLmPlan.ForwardPlan(
+                        fplan.prefixIds(), fplan.dagToks(), fplan.dagPos(),
+                        fplan.maskRows(), fplan.maskCols(), fplan.mask(),
+                        new int[]{dupRows[i]}, new int[]{dupToks[i]}, 2,
+                        new int[]{-1, -1}, new int[]{-1, -1},
+                        new int[2], new int[2], new int[0], new int[0], new int[0]);
+                assertEquals(runner.evalDagForward(singlePlan)[0], dupOut[i], 1e-4f);
             }
         }
     }
