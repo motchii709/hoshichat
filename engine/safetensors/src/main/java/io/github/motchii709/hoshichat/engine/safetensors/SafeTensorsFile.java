@@ -403,6 +403,20 @@ public final class SafeTensorsFile implements AutoCloseable {
         }
     }
 
+    /**
+     * Package-private row streaming fast path used by {@link Q8Matrix#quantizeFromTensor}.
+     * Reads {@code count} consecutive elements starting at {@code startElem} directly into {@code dst}
+     * without allocating a full-tensor float copy. Returns {@code false} if {@code view} is not a
+     * {@link MappedTensorView}.
+     */
+    static boolean tryReadRowFloats(TensorView view, long startElem, int count, float[] dst) {
+        if (!(view instanceof MappedTensorView mapped)) {
+            return false;
+        }
+        mapped.readFloatsInto(startElem, count, dst);
+        return true;
+    }
+
     private final class MappedTensorView implements TensorView {
         private final TensorInfo info;
         private final long elementCount;
@@ -531,6 +545,81 @@ public final class SafeTensorsFile implements AutoCloseable {
                         "Byte index " + index + " out of bounds for length " + byteLength);
             }
             return readRawByte(info.dataOffsetStart() + index);
+        }
+
+        void readFloatsInto(long startElem, int count, float[] dst) {
+            ensureOpen();
+            if (count == 0) {
+                return;
+            }
+            DType dtype = info.dtype();
+            ensureFloatReadable(dtype);
+            if (startElem < 0L || count < 0 || startElem + count > elementCount) {
+                throw new IndexOutOfBoundsException(
+                        "Range [" + startElem + ", " + (startElem + count)
+                                + ") out of bounds for elementCount " + elementCount);
+            }
+            long byteStart = info.dataOffsetStart() + startElem * dtype.byteSize();
+            long byteLen = (long) count * dtype.byteSize();
+            if (singleChunk || isWithinSingleChunk(byteStart, byteLen)) {
+                ByteBuffer dup;
+                if (singleChunk) {
+                    dup = chunks[0].duplicate().order(ByteOrder.LITTLE_ENDIAN);
+                    dup.position((int) byteStart);
+                } else {
+                    int chunkIdx = (int) (byteStart >>> CHUNK_SHIFT);
+                    int inChunk = (int) (byteStart & CHUNK_MASK);
+                    dup = chunks[chunkIdx].duplicate().order(ByteOrder.LITTLE_ENDIAN);
+                    dup.position(inChunk);
+                }
+                switch (dtype) {
+                    case F32 -> {
+                        for (int i = 0; i < count; i++) {
+                            dst[i] = dup.getFloat();
+                        }
+                    }
+                    case F16 -> {
+                        for (int i = 0; i < count; i++) {
+                            dst[i] = HalfFloat.fp16ToFloatLut(dup.getShort());
+                        }
+                    }
+                    case BF16 -> {
+                        for (int i = 0; i < count; i++) {
+                            dst[i] = HalfFloat.bf16ToFloat(dup.getShort());
+                        }
+                    }
+                    case I8 -> {
+                        for (int i = 0; i < count; i++) {
+                            dst[i] = dup.get();
+                        }
+                    }
+                    default -> throw new UnsupportedOperationException("Unsupported dtype for float conversion: " + dtype);
+                }
+                return;
+            }
+            switch (dtype) {
+                case F32 -> {
+                    for (int i = 0; i < count; i++) {
+                        dst[i] = readRawFloatLE(byteStart + ((long) i << 2));
+                    }
+                }
+                case F16 -> {
+                    for (int i = 0; i < count; i++) {
+                        dst[i] = HalfFloat.fp16ToFloatLut(readRawShortLE(byteStart + ((long) i << 1)));
+                    }
+                }
+                case BF16 -> {
+                    for (int i = 0; i < count; i++) {
+                        dst[i] = HalfFloat.bf16ToFloat(readRawShortLE(byteStart + ((long) i << 1)));
+                    }
+                }
+                case I8 -> {
+                    for (int i = 0; i < count; i++) {
+                        dst[i] = readRawByte(byteStart + i);
+                    }
+                }
+                default -> throw new UnsupportedOperationException("Unsupported dtype for float conversion: " + dtype);
+            }
         }
 
         private boolean isWithinSingleChunk(long startOffset, long length) {
