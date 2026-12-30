@@ -121,7 +121,17 @@ class LatticeAndPrunerTest {
             LatticeBuilder.LatticeBuildResult lattice = builder.build("みつめ", Map.of("みつめ", "Mitsume"), Map.of());
 
             MitsumePruner pruner = MitsumePruner.load(st, config);
+            assertTrue(pruner.estimatedWeightMemoryBytes() > 0L, "weight memory bytes must be positive");
             PrunerScores scores = pruner.score(vocab, "み", lattice.reading(), lattice.edges());
+
+            // Verify single-threaded vs multi-threaded batched GEMM consistency
+            PrunerInputBuilder.PrunerInputs inputs = PrunerInputBuilder.build(
+                    vocab, config.pruner(), "み", lattice.reading(), lattice.edges());
+            PrunerScores s1 = pruner.score(inputs, 1);
+            PrunerScores s4 = pruner.score(inputs, 4);
+            for (int i = 0; i < s1.phi().length; i++) {
+                assertEquals(s1.phi()[i], s4.phi()[i], 1e-6f, "1T vs 4T phi mismatch at " + i);
+            }
 
             assertEquals(lattice.edges().length, scores.phi().length);
             assertEquals(lattice.edges().length * 4, scores.leftFactor().length);
@@ -183,10 +193,55 @@ class LatticeAndPrunerTest {
 
         try (SafeTensorsFile st = SafeTensorsFile.open(stPath)) {
             MitsumePruner pruner = MitsumePruner.load(st, config);
+            assertTrue(pruner.estimatedWeightMemoryBytes() > 0L);
             LatticeEdge[] edges = {new LatticeEdge(0, 1, "あ", 0, 0, -1, MitsumeConstants.KIND_PASS, 0.0f)};
             PrunerScores scores = pruner.score(vocab, "", "あ", edges);
             assertEquals(1, scores.phi().length);
             assertTrue(Float.isFinite(scores.phi()[0]));
+        }
+    }
+
+    @Test
+    void q8QuantizationReducesWeightMemoryVersusFp32() throws IOException {
+        int d = 64;
+        int rank = 16;
+        int encLayers = 2;
+        int stackLayers = 1;
+        int ffn = 128;
+        int vocabTotal = 128;
+        int maxTokens = 32;
+        String configJson = """
+                {
+                  "model": "synthetic-q8-mem",
+                  "pruner": {
+                    "layers": 2,
+                    "heads": 4,
+                    "d_model": 64,
+                    "rank": 16,
+                    "max_tokens": 32,
+                    "bos": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+                    "eos": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+                    "inter_layer": 1,
+                    "self_cond": true,
+                    "inter_bos": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+                    "inter_eos": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+                    "surface_buckets": 0,
+                    "head": { "type": "edge_stack", "layers": 1, "heads": 2, "ffn": 128, "per_char": 3.0, "min_keep": 8 }
+                  }
+                }
+                """;
+        MitsumeConfig config = MitsumeConfig.parse(configJson);
+        byte[] raw = buildSyntheticPrunerSafeTensors(d, rank, encLayers, stackLayers, 0, 0, ffn, vocabTotal, maxTokens, true);
+        Path stPath = tempDir.resolve("q8mem.safetensors");
+        Files.write(stPath, raw);
+
+        try (SafeTensorsFile st = SafeTensorsFile.open(stPath)) {
+            MitsumePruner pruner = MitsumePruner.load(st, config);
+            long q8Bytes = pruner.estimatedWeightMemoryBytes();
+            assertTrue(q8Bytes > 0L);
+            // Total FP32 safetensors payload is >2x larger than retained Q8-quantized pruner weights.
+            assertTrue(q8Bytes * 2L < raw.length,
+                    "expected Q8 weight footprint (" + q8Bytes + ") to be < 50% of FP32 file (" + raw.length + ")");
         }
     }
 

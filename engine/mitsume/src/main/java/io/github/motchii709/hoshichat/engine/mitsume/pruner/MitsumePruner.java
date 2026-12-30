@@ -5,6 +5,7 @@ import io.github.motchii709.hoshichat.engine.mitsume.MitsumeVocab;
 import io.github.motchii709.hoshichat.engine.mitsume.crf.SemiMarkovCrf;
 import io.github.motchii709.hoshichat.engine.mitsume.model.LatticeEdge;
 import io.github.motchii709.hoshichat.engine.mitsume.model.PrunerScores;
+import io.github.motchii709.hoshichat.engine.safetensors.Q8Matrix;
 import io.github.motchii709.hoshichat.engine.safetensors.SafeTensorsFile;
 import io.github.motchii709.hoshichat.engine.safetensors.TensorOps;
 import io.github.motchii709.hoshichat.engine.safetensors.TensorOpsProvider;
@@ -18,15 +19,20 @@ import java.util.Objects;
  * Pure Java 17 implementation of the Self-Conditioned Semi-Markov CRF Pruner matching upstream
  * {@code mitsume-ggml/cpp/ggml_pruner.cpp} and {@code mitsume-core/src/pruner_plan.rs}.
  *
- * <p>Supports all four {@code mitsume-v1} variants:
+ * <p>Optimized for low heap footprint and high CPU throughput via:
  * <ul>
- *   <li>{@code nano}: 2-band adaptive {@code char_emb} ({@code head}/{@code tail}/{@code tail_proj})</li>
- *   <li>{@code xsmall} / {@code small} / {@code medium}: dense {@code char_emb}</li>
+ *   <li>Streaming per-row symmetric INT8 quantization ({@link Q8Matrix}) for {@code char_emb}
+ *       (dense or 2-band {@code nano} head/tail), encoder layers, {@code EdgeStack} layers,
+ *       and large 2D linear projections ({@code rows * cols >= 4096}).</li>
+ *   <li>Flat contiguous {@code float[]} activation buffers with batched
+ *       {@link TensorOps#gemmQ8Parallel} calls instead of per-token {@code matvec} loops.</li>
  * </ul>
  */
 public final class MitsumePruner {
     private static final float LAYER_NORM_EPS = 1e-5f;
     private static final float INV_SQRT_2 = 0.7071067811865475f;
+    private static final int Q8_THRESHOLD = 4096;
+    private static final int DEFAULT_MAX_THREADS = 4;
 
     // EdgeStack relation codes matching pruner_plan.rs
     public static final byte REL_SELF = 0;
@@ -46,6 +52,7 @@ public final class MitsumePruner {
 
     private final MitsumeConfig.PrunerConfig cfg;
     private final TensorOps ops;
+    private final int defaultThreads;
     private final int dModel;
     private final int rank;
     private final int encHeads;
@@ -57,8 +64,7 @@ public final class MitsumePruner {
     private final float[] interBos;
     private final float[] interEos;
 
-    private final int charVocab;
-    private final float[] charEmb;
+    private final CharEmbTable charEmb;
     private final float[] segEmb;
     private final float[] posEmb;
     private final float[] surfLenEmb;
@@ -75,7 +81,7 @@ public final class MitsumePruner {
     private final byte[] wordEmbI8;
     private final float[] wordEmbScale;
     private final float[] wordEmbF32;
-    private final float[] wordProjW;
+    private final LinearW wordProj;
 
     private final LinearW surfProj;
     private final SpanProjW spanProj;
@@ -100,11 +106,13 @@ public final class MitsumePruner {
     private final LayerNormW stackMemNorm;
     private final StackLayerW[] stackLayers;
 
+    private final long estimatedWeightMemoryBytes;
+
     private MitsumePruner(
             MitsumeConfig.PrunerConfig cfg,
             TensorOps ops,
-            int charVocab,
-            float[] charEmb,
+            int defaultThreads,
+            CharEmbTable charEmb,
             float[] segEmb,
             float[] posEmb,
             float[] surfLenEmb,
@@ -120,7 +128,7 @@ public final class MitsumePruner {
             byte[] wordEmbI8,
             float[] wordEmbScale,
             float[] wordEmbF32,
-            float[] wordProjW,
+            LinearW wordProj,
             LinearW surfProj,
             SpanProjW spanProj,
             LayerNormW encNorm,
@@ -140,6 +148,7 @@ public final class MitsumePruner {
             StackLayerW[] stackLayers) {
         this.cfg = cfg;
         this.ops = ops;
+        this.defaultThreads = resolveThreads(defaultThreads);
         this.dModel = cfg.dModel();
         this.rank = cfg.rank();
         this.encHeads = cfg.heads();
@@ -150,7 +159,6 @@ public final class MitsumePruner {
         this.eos = cfg.eos() != null ? cfg.eos().clone() : new float[rank];
         this.interBos = cfg.interBos() != null ? cfg.interBos().clone() : this.bos;
         this.interEos = cfg.interEos() != null ? cfg.interEos().clone() : this.eos;
-        this.charVocab = charVocab;
         this.charEmb = charEmb;
         this.segEmb = segEmb;
         this.posEmb = posEmb;
@@ -167,7 +175,7 @@ public final class MitsumePruner {
         this.wordEmbI8 = wordEmbI8;
         this.wordEmbScale = wordEmbScale;
         this.wordEmbF32 = wordEmbF32;
-        this.wordProjW = wordProjW;
+        this.wordProj = wordProj;
         this.surfProj = surfProj;
         this.spanProj = spanProj;
         this.encNorm = encNorm;
@@ -185,15 +193,25 @@ public final class MitsumePruner {
         this.stackMinKeep = stackMinKeep;
         this.stackMemNorm = stackMemNorm;
         this.stackLayers = stackLayers;
+        this.estimatedWeightMemoryBytes = computeWeightMemoryBytes();
     }
 
     /** Loads all Pruner weights from {@code st} using {@code config} and {@link TensorOpsProvider#get()}. */
     public static MitsumePruner load(SafeTensorsFile st, MitsumeConfig config) throws IOException {
-        return load(st, config, TensorOpsProvider.get());
+        return load(st, config, TensorOpsProvider.get(), 0);
     }
 
     /** Loads all Pruner weights from {@code st} using {@code config} and an explicit {@link TensorOps}. */
     public static MitsumePruner load(SafeTensorsFile st, MitsumeConfig config, TensorOps ops) throws IOException {
+        return load(st, config, ops, 0);
+    }
+
+    /**
+     * Loads all Pruner weights from {@code st}, streaming large 2D tensors directly into
+     * {@link Q8Matrix} instances, with default thread count {@code threads} ({@code 0} = auto, max 4).
+     */
+    public static MitsumePruner load(
+            SafeTensorsFile st, MitsumeConfig config, TensorOps ops, int threads) throws IOException {
         Objects.requireNonNull(st, "st");
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(ops, "ops");
@@ -202,16 +220,15 @@ public final class MitsumePruner {
             throw new IOException("MitsumeConfig missing pruner section");
         }
         int d = cfg.dModel();
-        int r = cfg.rank();
         String p = "pruner.";
 
-        // 1. Char embedding (dense or 2-band adaptive for nano)
-        int charVocab;
-        float[] charEmb;
+        // 1. Char embedding (streamed directly to Q8Matrix; supports dense or 2-band adaptive nano)
+        CharEmbTable charEmb;
         if (st.hasTensor(p + "char_emb.weight")) {
             TensorView tv = st.tensor(p + "char_emb.weight");
-            charVocab = (int) tv.info().shape()[0];
-            charEmb = tv.copyToFloatArray();
+            int vocabSize = (int) tv.info().shape()[0];
+            Q8Matrix denseQ8 = Q8Matrix.quantizeFromTensor(tv, vocabSize, d);
+            charEmb = new CharEmbTable(denseQ8, null, null, vocabSize, vocabSize, d, 0);
         } else {
             TensorView headTv = requireTensor(st, p + "char_emb_head.weight");
             TensorView tailTv = requireTensor(st, p + "char_emb_tail.weight");
@@ -219,19 +236,10 @@ public final class MitsumePruner {
             int nHead = (int) headTv.info().shape()[0];
             int nTail = (int) tailTv.info().shape()[0];
             int rTail = (int) tailTv.info().shape()[1];
-            float[] headArr = headTv.copyToFloatArray();
-            float[] tailArr = tailTv.copyToFloatArray();
-            float[] projArr = projTv.copyToFloatArray(); // [D, rTail]
-            charVocab = nHead + nTail;
-            charEmb = new float[charVocab * d];
-            System.arraycopy(headArr, 0, charEmb, 0, headArr.length);
-            for (int i = 0; i < nTail; i++) {
-                int tailOff = i * rTail;
-                int outOff = (nHead + i) * d;
-                for (int c = 0; c < d; c++) {
-                    charEmb[outOff + c] = ops.dot(tailArr, tailOff, projArr, c * rTail, rTail);
-                }
-            }
+            Q8Matrix headQ8 = Q8Matrix.quantizeFromTensor(headTv, nHead, d);
+            Q8Matrix tailQ8 = Q8Matrix.quantizeFromTensor(tailTv, nTail, rTail);
+            float[] tailProj = projTv.copyToFloatArray(); // [D, rTail], tiny
+            charEmb = new CharEmbTable(headQ8, tailQ8, tailProj, nHead + nTail, nHead, d, rTail);
         }
 
         float[] segEmb = requireFloatArray(st, p + "seg_emb.weight");
@@ -275,7 +283,7 @@ public final class MitsumePruner {
             }
         }
 
-        // Optional hashed word embedding (INT8 + scale or F32)
+        // Optional hashed word embedding (keep already-INT8 word_emb.int8 untouched)
         int wordBucketsCfg = cfg.surfaceBuckets() != null ? cfg.surfaceBuckets() : 0;
         boolean hasWordEmb = false;
         boolean wordInt8 = false;
@@ -284,7 +292,7 @@ public final class MitsumePruner {
         byte[] wordEmbI8 = null;
         float[] wordEmbScale = null;
         float[] wordEmbF32 = null;
-        float[] wordProjW = null;
+        LinearW wordProj = null;
         if (wordBucketsCfg > 0) {
             if (st.hasTensor(p + "word_emb.int8") && st.hasTensor(p + "word_emb.scale")) {
                 TensorView i8Tv = st.tensor(p + "word_emb.int8");
@@ -293,7 +301,7 @@ public final class MitsumePruner {
                 wordDim = (int) i8Tv.info().shape()[1];
                 wordEmbI8 = i8Tv.copyToByteArray();
                 wordEmbScale = scTv.copyToFloatArray();
-                wordProjW = requireFloatArray(st, p + "word_proj.weight");
+                wordProj = loadLinear(st, p + "word_proj", false);
                 hasWordEmb = true;
                 wordInt8 = true;
             } else if (st.hasTensor(p + "word_emb.weight")) {
@@ -301,13 +309,13 @@ public final class MitsumePruner {
                 wordBuckets = (int) wTv.info().shape()[0];
                 wordDim = (int) wTv.info().shape()[1];
                 wordEmbF32 = wTv.copyToFloatArray();
-                wordProjW = requireFloatArray(st, p + "word_proj.weight");
+                wordProj = loadLinear(st, p + "word_proj", false);
                 hasWordEmb = true;
                 wordInt8 = false;
             }
         }
 
-        LinearW surfProj = loadLinear(st, p + "surf_proj");
+        LinearW surfProj = loadLinear(st, p + "surf_proj", false);
         SpanProjW spanProj = loadSpanProj(st, p + "span_proj", d);
         LayerNormW encNorm = loadLayerNorm(st, p + "enc_norm");
         LayerNormW edgeNorm = loadLayerNorm(st, p + "edge_norm");
@@ -323,7 +331,7 @@ public final class MitsumePruner {
             interNorm = loadLayerNorm(st, p + "inter_norm");
             interEdgeNorm = loadLayerNorm(st, p + "inter_edge_norm");
             interSpanProj = loadSpanProj(st, p + "inter_span_proj", d);
-            condProj = loadLinear(st, p + "cond_proj");
+            condProj = loadLinear(st, p + "cond_proj", false);
             interScores = loadScoreHead(st, p + "inter_");
         }
 
@@ -332,10 +340,10 @@ public final class MitsumePruner {
             String lp = p + "encoder.layers." + i + ".";
             encLayers[i] = new EncoderLayerW(
                     loadLayerNorm(st, lp + "norm1"),
-                    loadSelfAttn(st, lp + "self_attn"),
+                    loadSelfAttn(st, lp + "self_attn", true),
                     loadLayerNorm(st, lp + "norm2"),
-                    loadLinear(st, lp + "linear1"),
-                    loadLinear(st, lp + "linear2")
+                    loadLinear(st, lp + "linear1", true),
+                    loadLinear(st, lp + "linear2", true)
             );
         }
 
@@ -356,12 +364,12 @@ public final class MitsumePruner {
                 String sp = p + "stack.layers." + i + ".";
                 stackLayers[i] = new StackLayerW(
                         loadLayerNorm(st, sp + "norm1"),
-                        loadSelfAttn(st, sp + "self_attn"),
+                        loadSelfAttn(st, sp + "self_attn", true),
                         loadLayerNorm(st, sp + "norm2"),
-                        loadCrossAttn(st, sp + "cross_attn", d),
+                        loadCrossAttn(st, sp + "cross_attn", d, true),
                         loadLayerNorm(st, sp + "norm3"),
-                        loadLinear(st, sp + "linear1"),
-                        loadLinear(st, sp + "linear2"),
+                        loadLinear(st, sp + "linear1", true),
+                        loadLinear(st, sp + "linear2", true),
                         requireFloatArray(st, sp + "rel_emb"),
                         requireFloatArray(st, sp + "marg_scale")
                 );
@@ -369,35 +377,52 @@ public final class MitsumePruner {
         }
 
         return new MitsumePruner(
-                cfg, ops, charVocab, charEmb, segEmb, posEmb, surfLenEmb,
+                cfg, ops, threads, charEmb, segEmb, posEmb, surfLenEmb,
                 featTables, featRows, styleTables, historyTables, historyRows,
-                hasWordEmb, wordInt8, wordDim, wordBuckets, wordEmbI8, wordEmbScale, wordEmbF32, wordProjW,
+                hasWordEmb, wordInt8, wordDim, wordBuckets, wordEmbI8, wordEmbScale, wordEmbF32, wordProj,
                 surfProj, spanProj, encNorm, edgeNorm, finalScores,
                 interNorm, interEdgeNorm, interSpanProj, condProj, interScores,
                 encLayers, hasEdgeStack, stackHeads, stackPerChar, stackMinKeep, stackMemNorm, stackLayers
         );
     }
 
+    /** Returns the estimated retained weight memory footprint in bytes (Q8 matrices + FP32/INT8 tables). */
+    public long estimatedWeightMemoryBytes() {
+        return estimatedWeightMemoryBytes;
+    }
+
+    /** Returns the default worker thread count used for batched {@link TensorOps#gemmQ8Parallel} calls. */
+    public int defaultThreads() {
+        return defaultThreads;
+    }
+
     /** Executes the full 2-pass Self-Conditioned Pruner + EdgeStack over a lattice. */
     public PrunerScores score(
             MitsumeVocab vocab, String leftContext, String reading, LatticeEdge[] edges) {
         PrunerInputBuilder.PrunerInputs inputs = PrunerInputBuilder.build(vocab, cfg, leftContext, reading, edges);
-        return score(inputs);
+        return score(inputs, defaultThreads);
     }
 
     /** Executes the full 2-pass Self-Conditioned Pruner + EdgeStack from prepared inputs. */
     public PrunerScores score(PrunerInputBuilder.PrunerInputs inputs) {
+        return score(inputs, defaultThreads);
+    }
+
+    /** Executes the full 2-pass Self-Conditioned Pruner + EdgeStack using the specified thread budget. */
+    public PrunerScores score(PrunerInputBuilder.PrunerInputs inputs, int requestedThreads) {
         Objects.requireNonNull(inputs, "inputs");
         int eCount = inputs.edgeStarts().length;
         int n = inputs.readingLength();
         if (eCount == 0 || n == 0) {
             return new PrunerScores(new float[0], new float[0], new float[0], rank, bos.clone(), eos.clone());
         }
+        int threads = resolveThreads(requestedThreads);
         int tLen = inputs.tokens().length;
         int uCount = inputs.uniqueCount();
         int d = dModel;
+        int charVocab = charEmb.vocabSize;
 
-        // 1. Token embeddings [T, D] = char_emb + seg_emb + pos_emb
+        // 1. Flat contiguous token embeddings [T * D] = char_emb + seg_emb + pos_emb
         int maxPos = Math.max(1, posEmb.length / d);
         int maxSeg = Math.max(1, segEmb.length / d);
         float[] x = new float[tLen * d];
@@ -406,67 +431,63 @@ public final class MitsumePruner {
             int sid = clamp(inputs.segments()[t], 0, maxSeg - 1);
             int pid = clamp(t, 0, maxPos - 1);
             int xOff = t * d;
-            int cOff = cid * d;
             int sOff = sid * d;
             int pOff = pid * d;
             for (int c = 0; c < d; c++) {
-                x[xOff + c] = charEmb[cOff + c] + segEmb[sOff + c] + posEmb[pOff + c];
+                x[xOff + c] = segEmb[sOff + c] + posEmb[pOff + c];
             }
+            charEmb.addScaledRow(cid, 1.0f, x, xOff);
         }
 
-        // 2. Unique surface embeddings [U, D] = surf_proj(bag + surf_len_emb) + word_proj(hash_sum)
-        float[] surfOut = new float[uCount * d];
-        float[] bagRow = new float[d];
-        float[] wordSum = hasWordEmb ? new float[wordDim] : null;
-        float[] wordProjOut = hasWordEmb ? new float[d] : null;
+        // 2. Batched unique surface embeddings [U * D] = surf_proj(bag + surf_len_emb) + word_proj(hash_sum)
+        float[] surfBag = new float[uCount * d];
         int maxSurfLenIdx = Math.max(1, surfLenEmb.length / d) - 1;
         for (int u = 0; u < uCount; u++) {
-            Arrays.fill(bagRow, 0.0f);
+            int bagOff = u * d;
             int cnt = inputs.surfLengths()[u];
             int rowBase = u * PrunerInputBuilder.MAX_SURFACE_CHARS;
             if (cnt > 0) {
                 float share = 1.0f / (float) cnt;
                 for (int j = 0; j < cnt; j++) {
                     int cid = clamp(inputs.uniqueSurfaces()[rowBase + j], 0, charVocab - 1);
-                    int cOff = cid * d;
-                    for (int c = 0; c < d; c++) {
-                        bagRow[c] += share * charEmb[cOff + c];
-                    }
+                    charEmb.addScaledRow(cid, share, surfBag, bagOff);
                 }
             }
             int lenIdx = clamp(cnt, 0, maxSurfLenIdx);
             int lenOff = lenIdx * d;
             for (int c = 0; c < d; c++) {
-                bagRow[c] += surfLenEmb[lenOff + c];
+                surfBag[bagOff + c] += surfLenEmb[lenOff + c];
             }
-            float[] dst = new float[d];
-            linearRow(bagRow, surfProj, dst);
+        }
+        float[] surfOut = new float[uCount * d];
+        applyLinearBatch(surfBag, uCount, surfProj, surfOut, threads);
 
-            if (hasWordEmb && inputs.wordBuckets().length >= (u + 1) * 2) {
+        if (hasWordEmb && inputs.wordBuckets().length >= uCount * 2) {
+            float[] wordSum = new float[uCount * wordDim];
+            for (int u = 0; u < uCount; u++) {
                 int b0 = clamp(inputs.wordBuckets()[u * 2], 0, wordBuckets - 1);
                 int b1 = clamp(inputs.wordBuckets()[u * 2 + 1], 0, wordBuckets - 1);
+                int wOff = u * wordDim;
+                int off0 = b0 * wordDim;
+                int off1 = b1 * wordDim;
                 if (wordInt8) {
-                    int off0 = b0 * wordDim;
-                    int off1 = b1 * wordDim;
                     float s0 = wordEmbScale[b0];
                     float s1 = wordEmbScale[b1];
                     for (int c = 0; c < wordDim; c++) {
-                        wordSum[c] = wordEmbI8[off0 + c] * s0 + wordEmbI8[off1 + c] * s1;
+                        wordSum[wOff + c] = wordEmbI8[off0 + c] * s0 + wordEmbI8[off1 + c] * s1;
                     }
                 } else {
-                    int off0 = b0 * wordDim;
-                    int off1 = b1 * wordDim;
                     for (int c = 0; c < wordDim; c++) {
-                        wordSum[c] = wordEmbF32[off0 + c] + wordEmbF32[off1 + c];
+                        wordSum[wOff + c] = wordEmbF32[off0 + c] + wordEmbF32[off1 + c];
                     }
                 }
-                ops.matvec(wordProjW, d, wordDim, wordSum, wordProjOut);
-                ops.addInPlace(dst, wordProjOut, d);
             }
-            System.arraycopy(dst, 0, surfOut, u * d, d);
+            float[] wordProjOut = new float[uCount * d];
+            applyLinearBatch(wordSum, uCount, wordProj, wordProjOut, threads);
+            ops.addInPlace(surfOut, wordProjOut, uCount * d);
         }
 
-        // 3. Per-edge features [E, D] = surf[surfaceIdx] + categorical[5] + optional history/style
+        // 3. Per-edge features [E * D] = surf[surfaceIdx] + categorical[5] + optional history/style
         float[] edgeFeat = new float[eCount * d];
         int featWidth = PrunerInputBuilder.EDGE_FEATURES;
         for (int e = 0; e < eCount; e++) {
@@ -513,64 +534,82 @@ public final class MitsumePruner {
             }
         }
 
-        // 4. Lower pass + intermediate CRF marginals + feedback injection
+        // Reusable row scratch buffers for layer norms
+        float[] lnIn = new float[d];
+        float[] lnOut = new float[d];
+
+        // 4. Lower pass + intermediate CRF marginals + batched condProj feedback injection
         float[] interMarginals = null;
         if (selfCond) {
             for (int l = 0; l < interLayer; l++) {
-                runEncoderLayer(x, tLen, encLayers[l]);
+                runEncoderLayer(x, tLen, encLayers[l], lnIn, lnOut, threads);
             }
             float[] interQ = computeSpanPlusFeat(
                     x, inputs.readPositions(), n,
                     inputs.edgeStarts(), inputs.edgeEnds(), edgeFeat, eCount,
-                    interNorm, interSpanProj, interEdgeNorm);
-            PrunerScores interOut = runScoreHead(interQ, eCount, interScores, interBos, interEos);
+                    interNorm, interSpanProj, interEdgeNorm, lnIn, lnOut, threads);
+            PrunerScores interOut = runScoreHead(interQ, eCount, interScores, interBos, interEos, lnIn, lnOut, threads);
             interMarginals = SemiMarkovCrf.marginalsWithTemp(
                     interOut.phi(), interOut.leftFactor(), interOut.rightFactor(), rank,
                     interBos, interEos, inputs.edgeStarts(), inputs.edgeEnds(), n, 1.0f);
 
-            // Linearity identity: sum_e cov[pos, e] * (W @ ef[e] + b) = W @ (sum_e cov[pos, e] * ef[e]) + sum_e cov[pos, e] * b
-            float[] agg = new float[d];
-            float[] proj = new float[d];
+            // Linearity identity: sum_e cov[pos, e] * (W @ ef[e] + b) = W @ (sum_e cov[pos, e] * ef[e]) + covSum * b
+            float[] aggAll = new float[n * d];
+            float[] covSum = new float[n];
             for (int pos = 0; pos < n; pos++) {
-                int tok = inputs.readPositions()[pos];
-                if (tok < 0 || tok >= tLen) {
-                    continue;
-                }
-                Arrays.fill(agg, 0.0f);
-                float covSum = 0.0f;
+                int aOff = pos * d;
+                float csum = 0.0f;
                 for (int e = 0; e < eCount; e++) {
                     if (inputs.edgeStarts()[e] <= pos && pos < inputs.edgeEnds()[e]) {
                         float m = interMarginals[e];
                         if (m > 0.0f) {
-                            covSum += m;
+                            csum += m;
                             int efOff = e * d;
                             for (int c = 0; c < d; c++) {
-                                agg[c] += m * edgeFeat[efOff + c];
+                                aggAll[aOff + c] += m * edgeFeat[efOff + c];
                             }
                         }
                     }
                 }
-                if (covSum > 0.0f) {
-                    ops.matvec(condProj.w, d, d, agg, proj);
-                    int xOff = tok * d;
+                covSum[pos] = csum;
+            }
+            float[] projAll = new float[n * d];
+            applyLinearBatchNoBias(aggAll, n, condProj, projAll, threads);
+            for (int pos = 0; pos < n; pos++) {
+                float cs = covSum[pos];
+                if (cs <= 0.0f) {
+                    continue;
+                }
+                int tok = inputs.readPositions()[pos];
+                if (tok < 0 || tok >= tLen) {
+                    continue;
+                }
+                int xOff = tok * d;
+                int pOff = pos * d;
+                float[] cb = condProj.b;
+                if (cb != null) {
                     for (int c = 0; c < d; c++) {
-                        x[xOff + c] += proj[c] + covSum * condProj.b[c];
+                        x[xOff + c] += projAll[pOff + c] + cs * cb[c];
+                    }
+                } else {
+                    for (int c = 0; c < d; c++) {
+                        x[xOff + c] += projAll[pOff + c];
                     }
                 }
             }
         }
 
-        // 5. Upper encoder layers -> enc_norm -> span_proj + edge_feat -> edge_norm -> q0 [E, D]
+        // 5. Upper encoder layers -> enc_norm -> span_proj + edge_feat -> edge_norm -> q0 [E * D]
         for (int l = interLayer; l < encLayersCount; l++) {
-            runEncoderLayer(x, tLen, encLayers[l]);
+            runEncoderLayer(x, tLen, encLayers[l], lnIn, lnOut, threads);
         }
         float[] mem = new float[tLen * d];
-        layerNormRows(x, tLen, encNorm, mem);
+        layerNormRows(x, tLen, encNorm, mem, lnIn, lnOut);
 
         float[] q0 = computeSpanPlusFeatAlreadyNormed(
                 mem, inputs.readPositions(), n,
                 inputs.edgeStarts(), inputs.edgeEnds(), edgeFeat, eCount,
-                spanProj, edgeNorm);
+                spanProj, edgeNorm, lnIn, lnOut, threads);
 
         // 6. EdgeStack head over top-K edges ranked by intermediate CRF marginals
         if (hasEdgeStack && eCount > 0) {
@@ -583,18 +622,18 @@ public final class MitsumePruner {
                 System.arraycopy(q0, plan.indices[i] * d, cur, i * d, d);
             }
             float[] memN = new float[tLen * d];
-            layerNormRows(mem, tLen, stackMemNorm, memN);
+            layerNormRows(mem, tLen, stackMemNorm, memN, lnIn, lnOut);
 
             float[] tmpNorm = new float[k * d];
             for (int l = 0; l < stackLayers.length; l++) {
                 StackLayerW sl = stackLayers[l];
                 float[] bias = plan.buildLayerBias(sl.relEmb, sl.margScale, stackHeads);
-                layerNormRows(cur, k, sl.norm1, tmpNorm);
-                runSelfAttn(tmpNorm, k, sl.selfAttn, stackHeads, bias, cur);
-                layerNormRows(cur, k, sl.norm2, tmpNorm);
-                runCrossAttn(tmpNorm, k, memN, tLen, sl.crossAttn, stackHeads, cur);
-                layerNormRows(cur, k, sl.norm3, tmpNorm);
-                runFfn(tmpNorm, k, sl.fc1, sl.fc2, cur);
+                layerNormRows(cur, k, sl.norm1, tmpNorm, lnIn, lnOut);
+                runSelfAttn(tmpNorm, k, sl.selfAttn, stackHeads, bias, cur, threads);
+                layerNormRows(cur, k, sl.norm2, tmpNorm, lnIn, lnOut);
+                runCrossAttn(tmpNorm, k, memN, tLen, sl.crossAttn, stackHeads, cur, threads);
+                layerNormRows(cur, k, sl.norm3, tmpNorm, lnIn, lnOut);
+                runFfn(tmpNorm, k, sl.fc1, sl.fc2, cur, threads);
             }
             for (int i = 0; i < k; i++) {
                 System.arraycopy(cur, i * d, q0, plan.indices[i] * d, d);
@@ -602,57 +641,50 @@ public final class MitsumePruner {
         }
 
         // 7. Final unary + factor head
-        return runScoreHead(q0, eCount, finalScores, bos, eos);
+        return runScoreHead(q0, eCount, finalScores, bos, eos, lnIn, lnOut, threads);
     }
 
     private float[] computeSpanPlusFeat(
             float[] x, int[] readPos, int n,
             int[] starts, int[] ends, float[] edgeFeat, int eCount,
-            LayerNormW preNorm, SpanProjW sp, LayerNormW postEdgeNorm) {
+            LayerNormW preNorm, SpanProjW sp, LayerNormW postEdgeNorm,
+            float[] lnIn, float[] lnOut, int threads) {
         int d = dModel;
         float[] reading = new float[n * d];
-        float[] rowIn = new float[d];
-        float[] rowOut = new float[d];
         for (int r = 0; r < n; r++) {
             int pos = readPos[r];
-            System.arraycopy(x, pos * d, rowIn, 0, d);
-            ops.layerNorm(rowIn, preNorm.w, preNorm.b, LAYER_NORM_EPS, rowOut);
-            System.arraycopy(rowOut, 0, reading, r * d, d);
+            System.arraycopy(x, pos * d, lnIn, 0, d);
+            ops.layerNorm(lnIn, preNorm.w, preNorm.b, LAYER_NORM_EPS, lnOut);
+            System.arraycopy(lnOut, 0, reading, r * d, d);
         }
-        return finishSpanPlusFeat(reading, n, starts, ends, edgeFeat, eCount, sp, postEdgeNorm);
+        return finishSpanPlusFeat(reading, n, starts, ends, edgeFeat, eCount, sp, postEdgeNorm, lnIn, lnOut, threads);
     }
 
     private float[] computeSpanPlusFeatAlreadyNormed(
             float[] mem, int[] readPos, int n,
             int[] starts, int[] ends, float[] edgeFeat, int eCount,
-            SpanProjW sp, LayerNormW postEdgeNorm) {
+            SpanProjW sp, LayerNormW postEdgeNorm,
+            float[] lnIn, float[] lnOut, int threads) {
         int d = dModel;
         float[] reading = new float[n * d];
         for (int r = 0; r < n; r++) {
             int pos = readPos[r];
             System.arraycopy(mem, pos * d, reading, r * d, d);
         }
-        return finishSpanPlusFeat(reading, n, starts, ends, edgeFeat, eCount, sp, postEdgeNorm);
+        return finishSpanPlusFeat(reading, n, starts, ends, edgeFeat, eCount, sp, postEdgeNorm, lnIn, lnOut, threads);
     }
 
     private float[] finishSpanPlusFeat(
             float[] reading, int n, int[] starts, int[] ends, float[] edgeFeat, int eCount,
-            SpanProjW sp, LayerNormW postEdgeNorm) {
+            SpanProjW sp, LayerNormW postEdgeNorm,
+            float[] lnIn, float[] lnOut, int threads) {
         int d = dModel;
         float[] pFirst = new float[n * d];
         float[] pLast = new float[n * d];
         float[] pMean = new float[n * d];
-        float[] row = new float[d];
-        float[] out = new float[d];
-        for (int r = 0; r < n; r++) {
-            System.arraycopy(reading, r * d, row, 0, d);
-            ops.matvec(sp.wFirst, d, d, row, out);
-            System.arraycopy(out, 0, pFirst, r * d, d);
-            ops.matvec(sp.wLast, d, d, row, out);
-            System.arraycopy(out, 0, pLast, r * d, d);
-            ops.matvec(sp.wMean, d, d, row, out);
-            System.arraycopy(out, 0, pMean, r * d, d);
-        }
+        applyLinearBatchNoBias(reading, n, sp.wFirst, pFirst, threads);
+        applyLinearBatchNoBias(reading, n, sp.wLast, pLast, threads);
+        applyLinearBatchNoBias(reading, n, sp.wMean, pMean, threads);
 
         // Prefix sums for O(1) span mean
         float[] psum = new float[(n + 1) * d];
@@ -667,8 +699,6 @@ public final class MitsumePruner {
 
         int maxR = Math.max(0, n - 1);
         float[] q = new float[eCount * d];
-        float[] sum = new float[d];
-        float[] normed = new float[d];
         for (int e = 0; e < eCount; e++) {
             int s = clamp(starts[e], 0, maxR);
             int t = clamp(ends[e] - 1, 0, maxR);
@@ -681,69 +711,63 @@ public final class MitsumePruner {
             int hiOff = hi * d;
             int efOff = e * d;
             for (int c = 0; c < d; c++) {
-                sum[c] = pFirst[fOff + c] + pLast[lOff + c] + sp.b[c]
+                lnIn[c] = pFirst[fOff + c] + pLast[lOff + c] + sp.b[c]
                         + edgeFeat[efOff + c] + (psum[hiOff + c] - psum[loOff + c]) * invLen;
             }
-            ops.layerNorm(sum, postEdgeNorm.w, postEdgeNorm.b, LAYER_NORM_EPS, normed);
-            System.arraycopy(normed, 0, q, efOff, d);
+            ops.layerNorm(lnIn, postEdgeNorm.w, postEdgeNorm.b, LAYER_NORM_EPS, lnOut);
+            System.arraycopy(lnOut, 0, q, efOff, d);
         }
         return q;
     }
 
-    private PrunerScores runScoreHead(float[] q, int eCount, ScoreHeadW head, float[] bosVec, float[] eosVec) {
+    private PrunerScores runScoreHead(
+            float[] q, int eCount, ScoreHeadW head, float[] bosVec, float[] eosVec,
+            float[] lnIn, float[] lnOut, int threads) {
         int d = dModel;
         int r = rank;
+        float[] uNormed = new float[eCount * d];
+        float[] fNormed = new float[eCount * d];
+        for (int e = 0; e < eCount; e++) {
+            int off = e * d;
+            System.arraycopy(q, off, lnIn, 0, d);
+            ops.layerNorm(lnIn, head.unaryNorm.w, head.unaryNorm.b, LAYER_NORM_EPS, lnOut);
+            System.arraycopy(lnOut, 0, uNormed, off, d);
+
+            ops.layerNorm(lnIn, head.outNorm.w, head.outNorm.b, LAYER_NORM_EPS, lnOut);
+            System.arraycopy(lnOut, 0, fNormed, off, d);
+        }
+
+        int ffnDim = head.unaryFc1.outDim;
+        float[] hid = new float[eCount * ffnDim];
+        applyLinearBatch(uNormed, eCount, head.unaryFc1, hid, threads);
+        geluErfInPlace(hid, eCount * ffnDim);
         float[] phi = new float[eCount];
+        applyLinearBatch(hid, eCount, head.unaryFc2, phi, threads);
+
         float[] left = new float[eCount * r];
         float[] right = new float[eCount * r];
-        float[] row = new float[d];
-        float[] normed = new float[d];
-        int ffnDim = head.unaryFc1.outDim;
-        float[] hid = new float[ffnDim];
-        float[] single = new float[1];
-        float[] lOut = new float[r];
-        float[] rOut = new float[r];
-
-        for (int e = 0; e < eCount; e++) {
-            System.arraycopy(q, e * d, row, 0, d);
-            ops.layerNorm(row, head.unaryNorm.w, head.unaryNorm.b, LAYER_NORM_EPS, normed);
-            linearRow(normed, head.unaryFc1, hid);
-            for (int i = 0; i < ffnDim; i++) {
-                hid[i] = geluErf(hid[i]);
-            }
-            linearRow(hid, head.unaryFc2, single);
-            phi[e] = single[0];
-
-            ops.layerNorm(row, head.outNorm.w, head.outNorm.b, LAYER_NORM_EPS, normed);
-            linearRow(normed, head.left, lOut);
-            linearRow(normed, head.right, rOut);
-            System.arraycopy(lOut, 0, left, e * r, r);
-            System.arraycopy(rOut, 0, right, e * r, r);
-        }
+        applyLinearBatch(fNormed, eCount, head.left, left, threads);
+        applyLinearBatch(fNormed, eCount, head.right, right, threads);
         return new PrunerScores(phi, left, right, r, bosVec.clone(), eosVec.clone());
     }
 
-    private void runEncoderLayer(float[] x, int tLen, EncoderLayerW layer) {
+    private void runEncoderLayer(
+            float[] x, int tLen, EncoderLayerW layer, float[] lnIn, float[] lnOut, int threads) {
         int d = dModel;
         float[] norm = new float[tLen * d];
-        layerNormRows(x, tLen, layer.norm1, norm);
-        runSelfAttn(norm, tLen, layer.attn, encHeads, null, x);
-        layerNormRows(x, tLen, layer.norm2, norm);
-        runFfn(norm, tLen, layer.fc1, layer.fc2, x);
+        layerNormRows(x, tLen, layer.norm1, norm, lnIn, lnOut);
+        runSelfAttn(norm, tLen, layer.attn, encHeads, null, x, threads);
+        layerNormRows(x, tLen, layer.norm2, norm, lnIn, lnOut);
+        runFfn(norm, tLen, layer.fc1, layer.fc2, x, threads);
     }
 
-    private void runSelfAttn(float[] x, int tLen, SelfAttnW attn, int heads, float[] biasMask, float[] residualDst) {
+    private void runSelfAttn(
+            float[] x, int tLen, SelfAttnW attn, int heads, float[] biasMask, float[] residualDst, int threads) {
         int d = dModel;
         int hd = d / heads;
         float scale = 1.0f / (float) Math.sqrt(hd);
         float[] qkv = new float[tLen * 3 * d];
-        float[] inRow = new float[d];
-        float[] outRow = new float[3 * d];
-        for (int t = 0; t < tLen; t++) {
-            System.arraycopy(x, t * d, inRow, 0, d);
-            linearRow(inRow, attn.inProj, outRow);
-            System.arraycopy(outRow, 0, qkv, t * 3 * d, 3 * d);
-        }
+        applyLinearBatch(x, tLen, attn.inProj, qkv, threads);
 
         float[] ctx = new float[tLen * d];
         float[] scores = new float[tLen];
@@ -782,41 +806,21 @@ public final class MitsumePruner {
             }
         }
 
-        float[] projIn = new float[d];
-        float[] projOut = new float[d];
-        for (int t = 0; t < tLen; t++) {
-            System.arraycopy(ctx, t * d, projIn, 0, d);
-            linearRow(projIn, attn.outProj, projOut);
-            int dstOff = t * d;
-            for (int c = 0; c < d; c++) {
-                residualDst[dstOff + c] += projOut[c];
-            }
-        }
+        float[] proj = new float[tLen * d];
+        applyLinearBatch(ctx, tLen, attn.outProj, proj, threads);
+        ops.addInPlace(residualDst, proj, tLen * d);
     }
 
     private void runCrossAttn(
-            float[] qIn, int kLen, float[] mem, int tLen, CrossAttnW attn, int heads, float[] residualDst) {
+            float[] qIn, int kLen, float[] mem, int tLen, CrossAttnW attn, int heads, float[] residualDst, int threads) {
         int d = dModel;
         int hd = d / heads;
         float scale = 1.0f / (float) Math.sqrt(hd);
 
         float[] qMat = new float[kLen * d];
-        float[] qRowIn = new float[d];
-        float[] qRowOut = new float[d];
-        for (int i = 0; i < kLen; i++) {
-            System.arraycopy(qIn, i * d, qRowIn, 0, d);
-            linearRow(qRowIn, attn.qProj, qRowOut);
-            System.arraycopy(qRowOut, 0, qMat, i * d, d);
-        }
-
+        applyLinearBatch(qIn, kLen, attn.qProj, qMat, threads);
         float[] kvMat = new float[tLen * 2 * d];
-        float[] mRowIn = new float[d];
-        float[] kvRowOut = new float[2 * d];
-        for (int t = 0; t < tLen; t++) {
-            System.arraycopy(mem, t * d, mRowIn, 0, d);
-            linearRow(mRowIn, attn.kvProj, kvRowOut);
-            System.arraycopy(kvRowOut, 0, kvMat, t * 2 * d, 2 * d);
-        }
+        applyLinearBatch(mem, tLen, attn.kvProj, kvMat, threads);
 
         float[] ctx = new float[kLen * d];
         float[] scores = new float[tLen];
@@ -843,53 +847,76 @@ public final class MitsumePruner {
             }
         }
 
-        float[] projIn = new float[d];
-        float[] projOut = new float[d];
-        for (int i = 0; i < kLen; i++) {
-            System.arraycopy(ctx, i * d, projIn, 0, d);
-            linearRow(projIn, attn.outProj, projOut);
-            int dstOff = i * d;
-            for (int c = 0; c < d; c++) {
-                residualDst[dstOff + c] += projOut[c];
-            }
-        }
+        float[] proj = new float[kLen * d];
+        applyLinearBatch(ctx, kLen, attn.outProj, proj, threads);
+        ops.addInPlace(residualDst, proj, kLen * d);
     }
 
-    private void runFfn(float[] x, int rows, LinearW fc1, LinearW fc2, float[] residualDst) {
+    private void runFfn(
+            float[] x, int rows, LinearW fc1, LinearW fc2, float[] residualDst, int threads) {
         int d = dModel;
         int f = fc1.outDim;
-        float[] inRow = new float[d];
-        float[] hid = new float[f];
-        float[] outRow = new float[d];
-        for (int r = 0; r < rows; r++) {
-            System.arraycopy(x, r * d, inRow, 0, d);
-            linearRow(inRow, fc1, hid);
-            for (int i = 0; i < f; i++) {
-                hid[i] = geluErf(hid[i]);
-            }
-            linearRow(hid, fc2, outRow);
-            int dstOff = r * d;
-            for (int c = 0; c < d; c++) {
-                residualDst[dstOff + c] += outRow[c];
-            }
-        }
+        float[] hid = new float[rows * f];
+        applyLinearBatch(x, rows, fc1, hid, threads);
+        geluErfInPlace(hid, rows * f);
+        float[] out = new float[rows * d];
+        applyLinearBatch(hid, rows, fc2, out, threads);
+        ops.addInPlace(residualDst, out, rows * d);
     }
 
-    private void layerNormRows(float[] x, int rows, LayerNormW ln, float[] out) {
+    private void layerNormRows(float[] x, int rows, LayerNormW ln, float[] out, float[] lnIn, float[] lnOut) {
         int d = dModel;
-        float[] inRow = new float[d];
-        float[] outRow = new float[d];
         for (int r = 0; r < rows; r++) {
-            System.arraycopy(x, r * d, inRow, 0, d);
-            ops.layerNorm(inRow, ln.w, ln.b, LAYER_NORM_EPS, outRow);
-            System.arraycopy(outRow, 0, out, r * d, d);
+            int off = r * d;
+            System.arraycopy(x, off, lnIn, 0, d);
+            ops.layerNorm(lnIn, ln.w, ln.b, LAYER_NORM_EPS, lnOut);
+            System.arraycopy(lnOut, 0, out, off, d);
         }
     }
 
-    private void linearRow(float[] x, LinearW lin, float[] out) {
-        ops.matvec(lin.w, lin.outDim, lin.inDim, x, out);
+    private void applyLinearBatch(float[] x, int m, LinearW lin, float[] out, int threads) {
+        applyLinearBatchNoBias(x, m, lin, out, threads);
         if (lin.b != null) {
-            ops.addInPlace(out, lin.b, lin.outDim);
+            addBiasInPlace(out, m, lin.outDim, lin.b);
+        }
+    }
+
+    private void applyLinearBatchNoBias(float[] x, int m, LinearW lin, float[] out, int threads) {
+        if (m == 0) {
+            return;
+        }
+        if (lin.q8 != null) {
+            ops.gemmQ8Parallel(x, m, lin.inDim, lin.q8, out, threads);
+            return;
+        }
+        int k = lin.inDim;
+        int n = lin.outDim;
+        float[] w = lin.w;
+        float[] inRow = (m == 1) ? x : new float[k];
+        float[] outRow = (m == 1) ? out : new float[n];
+        if (m == 1) {
+            ops.matvec(w, n, k, inRow, outRow);
+            return;
+        }
+        for (int r = 0; r < m; r++) {
+            System.arraycopy(x, r * k, inRow, 0, k);
+            ops.matvec(w, n, k, inRow, outRow);
+            System.arraycopy(outRow, 0, out, r * n, n);
+        }
+    }
+
+    private static void addBiasInPlace(float[] mat, int rows, int cols, float[] bias) {
+        for (int r = 0; r < rows; r++) {
+            int off = r * cols;
+            for (int c = 0; c < cols; c++) {
+                mat[off + c] += bias[c];
+            }
+        }
+    }
+
+    private static void geluErfInPlace(float[] data, int len) {
+        for (int i = 0; i < len; i++) {
+            data[i] = geluErf(data[i]);
         }
     }
 
@@ -903,6 +930,91 @@ public final class MitsumePruner {
         float erfcAz = poly * (float) Math.exp(-az * az);
         float erfZ = z >= 0.0f ? (1.0f - erfcAz) : (erfcAz - 1.0f);
         return 0.5f * x * (1.0f + erfZ);
+    }
+
+    private static int resolveThreads(int requested) {
+        if (requested > 0) {
+            return requested;
+        }
+        return Math.max(1, Math.min(DEFAULT_MAX_THREADS, Runtime.getRuntime().availableProcessors()));
+    }
+
+    private long computeWeightMemoryBytes() {
+        long bytes = 0L;
+        bytes += charEmb.memoryBytes();
+        bytes += floatBytes(segEmb) + floatBytes(posEmb) + floatBytes(surfLenEmb);
+        bytes += floatBytes(bos) + floatBytes(eos);
+        if (interBos != bos) {
+            bytes += floatBytes(interBos);
+        }
+        if (interEos != eos) {
+            bytes += floatBytes(interEos);
+        }
+        for (float[] ft : featTables) {
+            bytes += floatBytes(ft);
+        }
+        for (float[] st : styleTables) {
+            bytes += floatBytes(st);
+        }
+        for (float[] ht : historyTables) {
+            bytes += floatBytes(ht);
+        }
+        if (wordEmbI8 != null) {
+            bytes += wordEmbI8.length;
+        }
+        bytes += floatBytes(wordEmbScale) + floatBytes(wordEmbF32);
+        bytes += linearBytes(wordProj);
+        bytes += linearBytes(surfProj) + spanBytes(spanProj);
+        bytes += lnBytes(encNorm) + lnBytes(edgeNorm) + scoreHeadBytes(finalScores);
+        bytes += lnBytes(interNorm) + lnBytes(interEdgeNorm) + spanBytes(interSpanProj)
+                + linearBytes(condProj) + scoreHeadBytes(interScores);
+        for (EncoderLayerW el : encLayers) {
+            bytes += lnBytes(el.norm1) + selfAttnBytes(el.attn) + lnBytes(el.norm2)
+                    + linearBytes(el.fc1) + linearBytes(el.fc2);
+        }
+        bytes += lnBytes(stackMemNorm);
+        for (StackLayerW sl : stackLayers) {
+            bytes += lnBytes(sl.norm1) + selfAttnBytes(sl.selfAttn)
+                    + lnBytes(sl.norm2) + crossAttnBytes(sl.crossAttn)
+                    + lnBytes(sl.norm3) + linearBytes(sl.fc1) + linearBytes(sl.fc2)
+                    + floatBytes(sl.relEmb) + floatBytes(sl.margScale);
+        }
+        return bytes;
+    }
+
+    private static long floatBytes(float[] arr) {
+        return arr == null ? 0L : (long) arr.length * Float.BYTES;
+    }
+
+    private static long lnBytes(LayerNormW ln) {
+        return ln == null ? 0L : floatBytes(ln.w) + floatBytes(ln.b);
+    }
+
+    private static long linearBytes(LinearW lin) {
+        if (lin == null) {
+            return 0L;
+        }
+        long wb = lin.q8 != null ? lin.q8.memoryBytes() : floatBytes(lin.w);
+        return wb + floatBytes(lin.b);
+    }
+
+    private static long spanBytes(SpanProjW sp) {
+        return sp == null ? 0L
+                : linearBytes(sp.wFirst) + linearBytes(sp.wLast) + linearBytes(sp.wMean) + floatBytes(sp.b);
+    }
+
+    private static long selfAttnBytes(SelfAttnW sa) {
+        return sa == null ? 0L : linearBytes(sa.inProj) + linearBytes(sa.outProj);
+    }
+
+    private static long crossAttnBytes(CrossAttnW ca) {
+        return ca == null ? 0L : linearBytes(ca.qProj) + linearBytes(ca.kvProj) + linearBytes(ca.outProj);
+    }
+
+    private static long scoreHeadBytes(ScoreHeadW sh) {
+        return sh == null ? 0L
+                : lnBytes(sh.unaryNorm) + linearBytes(sh.unaryFc1) + linearBytes(sh.unaryFc2)
+                + lnBytes(sh.outNorm) + linearBytes(sh.left) + linearBytes(sh.right);
     }
 
     /** EdgeStack top-K selection and relation matrix matching {@code pruner_plan.rs}. */
@@ -1025,13 +1137,23 @@ public final class MitsumePruner {
                 requireFloatArray(st, prefix + ".bias"));
     }
 
-    private static LinearW loadLinear(SafeTensorsFile st, String prefix) throws IOException {
+    private static LinearW loadLinear(SafeTensorsFile st, String prefix, boolean forceQ8) throws IOException {
         TensorView wTv = requireTensor(st, prefix + ".weight");
         long[] shape = wTv.info().shape();
         int outDim = (int) shape[0];
         int inDim = (int) shape[1];
         float[] b = st.hasTensor(prefix + ".bias") ? st.tensor(prefix + ".bias").copyToFloatArray() : null;
-        return new LinearW(wTv.copyToFloatArray(), b, outDim, inDim);
+        if (forceQ8 || (long) outDim * inDim >= Q8_THRESHOLD) {
+            return new LinearW(Q8Matrix.quantizeFromTensor(wTv, outDim, inDim), null, b, outDim, inDim);
+        }
+        return new LinearW(null, wTv.copyToFloatArray(), b, outDim, inDim);
+    }
+
+    private static LinearW wrapLinear(float[] w, float[] b, int outDim, int inDim, boolean forceQ8) {
+        if (forceQ8 || (long) outDim * inDim >= Q8_THRESHOLD) {
+            return new LinearW(Q8Matrix.quantizeFromFloat(w, outDim, inDim), null, b, outDim, inDim);
+        }
+        return new LinearW(null, w, b, outDim, inDim);
     }
 
     private static SpanProjW loadSpanProj(SafeTensorsFile st, String prefix, int d) throws IOException {
@@ -1047,22 +1169,29 @@ public final class MitsumePruner {
             System.arraycopy(raw, rawRow + 2 * d, wMean, partRow, d);
         }
         float[] b = requireFloatArray(st, prefix + ".bias");
-        return new SpanProjW(wFirst, wLast, wMean, b);
+        boolean q8 = (long) d * d >= Q8_THRESHOLD;
+        return new SpanProjW(
+                wrapLinear(wFirst, null, d, d, q8),
+                wrapLinear(wLast, null, d, d, q8),
+                wrapLinear(wMean, null, d, d, q8),
+                b);
     }
 
-    private static SelfAttnW loadSelfAttn(SafeTensorsFile st, String prefix) throws IOException {
+    private static SelfAttnW loadSelfAttn(SafeTensorsFile st, String prefix, boolean forceQ8) throws IOException {
         TensorView inWTv = requireTensor(st, prefix + ".in_proj_weight");
         long[] shape = inWTv.info().shape();
-        LinearW inProj = new LinearW(
-                inWTv.copyToFloatArray(),
-                requireFloatArray(st, prefix + ".in_proj_bias"),
-                (int) shape[0],
-                (int) shape[1]);
-        LinearW outProj = loadLinear(st, prefix + ".out_proj");
+        int outDim = (int) shape[0];
+        int inDim = (int) shape[1];
+        float[] inB = requireFloatArray(st, prefix + ".in_proj_bias");
+        LinearW inProj = (forceQ8 || (long) outDim * inDim >= Q8_THRESHOLD)
+                ? new LinearW(Q8Matrix.quantizeFromTensor(inWTv, outDim, inDim), null, inB, outDim, inDim)
+                : new LinearW(null, inWTv.copyToFloatArray(), inB, outDim, inDim);
+        LinearW outProj = loadLinear(st, prefix + ".out_proj", forceQ8);
         return new SelfAttnW(inProj, outProj);
     }
 
-    private static CrossAttnW loadCrossAttn(SafeTensorsFile st, String prefix, int d) throws IOException {
+    private static CrossAttnW loadCrossAttn(
+            SafeTensorsFile st, String prefix, int d, boolean forceQ8) throws IOException {
         float[] fullW = requireFloatArray(st, prefix + ".in_proj_weight"); // [3*D, D]
         float[] fullB = requireFloatArray(st, prefix + ".in_proj_bias");   // [3*D]
         float[] qW = Arrays.copyOfRange(fullW, 0, d * d);
@@ -1070,28 +1199,86 @@ public final class MitsumePruner {
         float[] kvW = Arrays.copyOfRange(fullW, d * d, 3 * d * d);
         float[] kvB = Arrays.copyOfRange(fullB, d, 3 * d);
         return new CrossAttnW(
-                new LinearW(qW, qB, d, d),
-                new LinearW(kvW, kvB, 2 * d, d),
-                loadLinear(st, prefix + ".out_proj"));
+                wrapLinear(qW, qB, d, d, forceQ8),
+                wrapLinear(kvW, kvB, 2 * d, d, forceQ8),
+                loadLinear(st, prefix + ".out_proj", forceQ8));
     }
 
     private static ScoreHeadW loadScoreHead(SafeTensorsFile st, String prefix) throws IOException {
         return new ScoreHeadW(
                 loadLayerNorm(st, prefix + "unary.0"),
-                loadLinear(st, prefix + "unary.1"),
-                loadLinear(st, prefix + "unary.3"),
+                loadLinear(st, prefix + "unary.1", false),
+                loadLinear(st, prefix + "unary.3", false),
                 loadLayerNorm(st, prefix + "out_norm"),
-                loadLinear(st, prefix + "left"),
-                loadLinear(st, prefix + "right"));
+                loadLinear(st, prefix + "left", false),
+                loadLinear(st, prefix + "right", false));
+    }
+
+    /**
+     * Compact Q8-backed character embedding table supporting both dense {@code char_emb}
+     * and 2-band adaptive {@code nano} embeddings ({@code head} + {@code tail} + {@code tail_proj}).
+     */
+    private static final class CharEmbTable {
+        final Q8Matrix headQ8;
+        final Q8Matrix tailQ8;
+        final float[] tailProj; // [d, rTail]
+        final int vocabSize;
+        final int nHead;
+        final int d;
+        final int rTail;
+
+        CharEmbTable(Q8Matrix headQ8, Q8Matrix tailQ8, float[] tailProj,
+                     int vocabSize, int nHead, int d, int rTail) {
+            this.headQ8 = headQ8;
+            this.tailQ8 = tailQ8;
+            this.tailProj = tailProj;
+            this.vocabSize = vocabSize;
+            this.nHead = nHead;
+            this.d = d;
+            this.rTail = rTail;
+        }
+
+        void addScaledRow(int id, float weight, float[] dst, int dstOff) {
+            if (id < nHead || tailQ8 == null) {
+                byte[] data = headQ8.data();
+                float scale = headQ8.scales()[id] * weight;
+                int rowOff = id * d;
+                for (int c = 0; c < d; c++) {
+                    dst[dstOff + c] += data[rowOff + c] * scale;
+                }
+            } else {
+                int tailId = id - nHead;
+                byte[] tailData = tailQ8.data();
+                float eff = tailQ8.scales()[tailId] * weight;
+                int tailOff = tailId * rTail;
+                for (int c = 0; c < d; c++) {
+                    int pOff = c * rTail;
+                    float acc = 0.0f;
+                    for (int r = 0; r < rTail; r++) {
+                        acc += tailData[tailOff + r] * tailProj[pOff + r];
+                    }
+                    dst[dstOff + c] += eff * acc;
+                }
+            }
+        }
+
+        long memoryBytes() {
+            long bytes = headQ8.memoryBytes();
+            if (tailQ8 != null) {
+                bytes += tailQ8.memoryBytes();
+            }
+            bytes += floatBytes(tailProj);
+            return bytes;
+        }
     }
 
     private record LayerNormW(float[] w, float[] b) {
     }
 
-    private record LinearW(float[] w, float[] b, int outDim, int inDim) {
+    private record LinearW(Q8Matrix q8, float[] w, float[] b, int outDim, int inDim) {
     }
 
-    private record SpanProjW(float[] wFirst, float[] wLast, float[] wMean, float[] b) {
+    private record SpanProjW(LinearW wFirst, LinearW wLast, LinearW wMean, float[] b) {
     }
 
     private record SelfAttnW(LinearW inProj, LinearW outProj) {
