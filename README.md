@@ -52,6 +52,24 @@ Separate HoshiChat local console benchmark: 12 responses without fallback; first
 
 Measured HoshiChat source: [`b2016e1`](https://github.com/motchii709/hoshichat/commit/b2016e109012b13a6e06ac2aa0299a0d0b61bce7). [Build](https://github.com/motchii709/hoshichat/actions/runs/52742804610) / [Neural Verify](https://github.com/motchii709/hoshichat/actions/runs/52742915479). Snapshot benchmark result JSON SHA-256: `9543ff3e2a6b89cdc15b82a1c48593d60a51b870009f5dee87a0f7ec8abd2506`.
 
+### 768 MiB heap follow-up / 768 MiB ヒープでの追加試験
+
+The same machine, source revision, one logical CPU, Serial GC, pre-generated world snapshot, no connected players, and 12 five-second idle samples were used, now with `-Xms128m -Xmx768m`.
+
+| Condition | Boot (s) | Median idle RSS (MiB) | Peak RSS through idle (MiB) | Last idle private bytes (MiB) | Median / max MSPT | Last sampled TPS |
+|---|---:|---:|---:|---:|---:|---:|
+| Forge only | 269.374 | 975.19 | 979.77 | 995.34 | 1.736 / 41.207 | 20 |
+| Tsuki Chat v1.3.2 | 249.052 | 982.05 | 986.93 | 997.75 | 1.643 / 48.112 | 20 |
+| HoshiChat v2.0.0-alpha.2 (`b2016e1`) | 222.236 | 999.52 | 1003.03 | 1001.64 | 1.6525 / 29.261 | 20 |
+
+All three completed all idle samples and stopped gracefully without OOM. This is the smallest **tested heap limit**, not a minimum total RAM requirement. HoshiChat's median idle working set was 24.33 MiB above Forge alone and 17.47 MiB above Tsuki Chat in this cohort; one sequential run per variant does not establish statistical significance. Neural weights were not loaded and player chat was not tested. The HoshiChat console-only conversion timing was 15 ms first, warm median 0 ms (below integer-ms resolution), max 18 ms; 9/12 phonetic targets matched, with the same `konnichiwa` bug in the measured revision. No 512 MiB test was performed.
+
+最大ヒープ768 MiBでも3構成とも起動・60秒アイドル測定・正常終了しました。HoshiChatの常駐メモリ中央値は約1,000 MiB。これはニューラルモデル未ロード、無人サーバーでの測定であり、最低必要RAMを保証するものではありません。
+
+768 MiB snapshot benchmark result JSON SHA-256: `c1c8562f9635e169600e4dd42e740151cc6246de2d71dcff9e0e85fec23173b5`.
+
+The measured revision's overlapping-`n` conversion bug was subsequently fixed in [`4a1acabb`](https://github.com/motchii709/hoshichat/commit/4a1acabbfc37e9afc7ae7fe7bcf38babd83af7c9). [Build](https://github.com/motchii709/hoshichat/actions/runs/52750236786) and [real-model verification](https://github.com/motchii709/hoshichat/actions/runs/52751804105) passed. The benchmark numbers above are still for `b2016e1`, not the fixed revision.
+
 ## Credits & Licenses / クレジットとライセンス
 
 - **Original Mod**: [Tsuki Chat](https://github.com/Meatwo310/tsuki-chat) by **Meatwo310** — MIT License
