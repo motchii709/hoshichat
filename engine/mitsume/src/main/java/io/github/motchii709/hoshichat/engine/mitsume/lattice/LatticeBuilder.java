@@ -189,11 +189,12 @@ public final class LatticeBuilder {
 
                 // 5. Optional exact-match English word fallback when the reading slice is ASCII letters
                 if (english != null && spanLen >= 2 && isAsciiWord(subReading)) {
-                    english.lookup(subReading).ifPresent(we -> {
-                        for (String surf : we.surfaces()) {
+                    var wordOpt = english.lookup(subReading);
+                    if (wordOpt.isPresent()) {
+                        for (String surf : wordOpt.get().surfaces()) {
                             ordered.add(Candidate.rule(start, end, surf, MitsumeConstants.KIND_LATIN));
                         }
-                    });
+                    }
                 }
 
                 // 6. Single-character passthrough / katakana / width-variant fallback (ensures 0 -> N connectivity)
