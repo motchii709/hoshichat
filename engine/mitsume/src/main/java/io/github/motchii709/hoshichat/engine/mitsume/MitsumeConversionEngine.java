@@ -1,0 +1,255 @@
+package io.github.motchii709.hoshichat.engine.mitsume;
+
+import io.github.motchii709.hoshichat.engine.api.ConversionCandidate;
+import io.github.motchii709.hoshichat.engine.api.ConversionEngine;
+import io.github.motchii709.hoshichat.engine.api.ConversionRequest;
+import io.github.motchii709.hoshichat.engine.api.ConversionResult;
+import io.github.motchii709.hoshichat.engine.mitsume.decode.ThreeTierConfig;
+import io.github.motchii709.hoshichat.engine.mitsume.decode.ThreeTierFusionDecoder;
+import io.github.motchii709.hoshichat.engine.mitsume.lattice.LatticeBuilder;
+import io.github.motchii709.hoshichat.engine.mitsume.lm.CharLmRunner;
+import io.github.motchii709.hoshichat.engine.mitsume.model.PrunedDag;
+import io.github.motchii709.hoshichat.engine.mitsume.model.PrunerScores;
+import io.github.motchii709.hoshichat.engine.mitsume.pruner.DagPruner;
+import io.github.motchii709.hoshichat.engine.mitsume.pruner.MitsumePruner;
+import io.github.motchii709.hoshichat.engine.safetensors.TensorOpsProvider;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Full Pure Java 17 {@link ConversionEngine} for {@code mitsume-v1} models
+ * ({@code nano}, {@code xsmall}, {@code small}, {@code medium}).
+ *
+ * <p>Executes the complete pipeline:
+ * {@link LatticeBuilder} -> {@link MitsumePruner} (2-pass Self-Conditioned + EdgeStack) ->
+ * {@link DagPruner} (homophone-safe decoupled temperature {@code T_prune = 1.35}) ->
+ * {@link ThreeTierFusionDecoder} + {@link CharLmRunner} (or CRF-only fallback when {@code lm == null}).
+ *
+ * <p>Thread-safe: serializes inference calls cleanly to keep memory bounded.
+ */
+public final class MitsumeConversionEngine implements ConversionEngine {
+    public static final String ENGINE_ID = "mitsume";
+
+    private final MitsumeModelBundle bundle;
+    private final MdictOverlay overlay;
+    private final LatticeBuilder latticeBuilder;
+    private final MitsumePruner pruner;
+    private final CharLmRunner charLm;
+    private final ThreeTierFusionDecoder decoder;
+    private final MitsumeConfig.PruneConfig pruneConfig;
+    private final Object inferLock = new Object();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    public static MitsumeConversionEngine open(MitsumeModelBundle bundle) throws IOException {
+        Objects.requireNonNull(bundle, "bundle");
+        return open(bundle, new MdictOverlay(bundle.lexicon()));
+    }
+
+    public static MitsumeConversionEngine open(MitsumeModelBundle bundle, MdictOverlay overlay) throws IOException {
+        Objects.requireNonNull(bundle, "bundle");
+        Objects.requireNonNull(overlay, "overlay");
+        LatticeBuilder latticeBuilder = new LatticeBuilder(bundle.lexicon(), overlay, bundle.english());
+        MitsumePruner pruner = MitsumePruner.load(bundle.safeTensors(), bundle.config(), TensorOpsProvider.get());
+        CharLmRunner charLm = CharLmRunner.load(bundle.safeTensors(), bundle.config(), bundle.vocab());
+        ThreeTierConfig fusionConfig = ThreeTierConfig.fromConfig(bundle.config());
+        ThreeTierFusionDecoder decoder = new ThreeTierFusionDecoder(charLm, bundle.vocab(), fusionConfig);
+        MitsumeConfig.PruneConfig pruneConfig = bundle.config().defaultPruneConfig();
+        return new MitsumeConversionEngine(bundle, overlay, latticeBuilder, pruner, charLm, decoder, pruneConfig);
+    }
+
+    public MitsumeConversionEngine(
+            MitsumeModelBundle bundle,
+            MdictOverlay overlay,
+            LatticeBuilder latticeBuilder,
+            MitsumePruner pruner,
+            CharLmRunner charLm,
+            ThreeTierFusionDecoder decoder,
+            MitsumeConfig.PruneConfig pruneConfig) {
+        this.bundle = Objects.requireNonNull(bundle, "bundle");
+        this.overlay = Objects.requireNonNull(overlay, "overlay");
+        this.latticeBuilder = Objects.requireNonNull(latticeBuilder, "latticeBuilder");
+        this.pruner = Objects.requireNonNull(pruner, "pruner");
+        this.charLm = charLm;
+        this.decoder = Objects.requireNonNull(decoder, "decoder");
+        this.pruneConfig = pruneConfig != null ? pruneConfig : MitsumeConfig.PruneConfig.defaults();
+    }
+
+    @Override
+    public String engineId() {
+        return ENGINE_ID;
+    }
+
+    @Override
+    public String modelId() {
+        return bundle.modelId();
+    }
+
+    @Override
+    public boolean isReady() {
+        return !closed.get() && !bundle.isClosed();
+    }
+
+    @Override
+    public ConversionResult convert(ConversionRequest request) {
+        Objects.requireNonNull(request, "request");
+        long startNanos = System.nanoTime();
+        if (!isReady()) {
+            return new ConversionResult(List.of(), 0L, ENGINE_ID, bundle.modelId(), true, "mitsume engine is closed");
+        }
+        String inputReading = request.readingHiragana();
+        if (inputReading.isEmpty()) {
+            return new ConversionResult(
+                    List.of(new ConversionCandidate("", 0.0f)),
+                    0L,
+                    ENGINE_ID,
+                    bundle.modelId(),
+                    false,
+                    "empty reading"
+            );
+        }
+
+        long deadlineNanos = request.deadlineMs() > 0L
+                ? startNanos + TimeUnit.MILLISECONDS.toNanos(request.deadlineMs())
+                : 0L;
+
+        synchronized (inferLock) {
+            if (!isReady()) {
+                return new ConversionResult(
+                        List.of(), elapsedMs(startNanos), ENGINE_ID, bundle.modelId(), true, "mitsume engine is closed"
+                );
+            }
+
+            // 1. Build lattice with dynamic user/server dictionaries injected directly.
+            LatticeBuilder.LatticeBuildResult built = latticeBuilder.build(
+                    inputReading,
+                    request.userDict(),
+                    request.serverDict()
+            );
+            String normalizedReading = built.reading();
+            int readingLength = normalizedReading.codePointCount(0, normalizedReading.length());
+            if (built.edges().length == 0 || readingLength == 0) {
+                return new ConversionResult(
+                        List.of(),
+                        elapsedMs(startNanos),
+                        ENGINE_ID,
+                        bundle.modelId(),
+                        true,
+                        "empty lattice"
+                );
+            }
+            if (isDeadlineExceeded(deadlineNanos)) {
+                return deadlineResult(startNanos);
+            }
+
+            // 2. Score lattice edges with 2-pass Self-Conditioned Pruner + EdgeStack.
+            PrunerScores scores = pruner.score(
+                    bundle.vocab(),
+                    request.leftContext(),
+                    normalizedReading,
+                    built.edges()
+            );
+            if (isDeadlineExceeded(deadlineNanos)) {
+                return deadlineResult(startNanos);
+            }
+
+            // 3. Prune lattice to homophone-safe connected DAG (T_prune = 1.35, T_attn = 1.0).
+            PrunedDag dag = DagPruner.prune(
+                    normalizedReading,
+                    readingLength,
+                    built.edges(),
+                    scores,
+                    pruneConfig,
+                    new int[0]
+            );
+            if (dag.edges().length == 0) {
+                return new ConversionResult(
+                        List.of(),
+                        elapsedMs(startNanos),
+                        ENGINE_ID,
+                        bundle.modelId(),
+                        true,
+                        "empty pruned DAG"
+                );
+            }
+            if (isDeadlineExceeded(deadlineNanos)) {
+                return deadlineResult(startNanos);
+            }
+
+            // 4. Decode Top-K candidates via 3-Tier CharLM fusion (or CRF-only when lm == null).
+            List<ConversionCandidate> candidates = decoder.decode(
+                    dag,
+                    request.leftContext(),
+                    request.maxCandidates()
+            );
+            if (candidates.isEmpty()) {
+                return new ConversionResult(
+                        List.of(),
+                        elapsedMs(startNanos),
+                        ENGINE_ID,
+                        bundle.modelId(),
+                        true,
+                        "no candidates decoded"
+                );
+            }
+
+            String note = charLm != null ? "ok" : "ok (crf-only)";
+            return new ConversionResult(
+                    candidates,
+                    elapsedMs(startNanos),
+                    ENGINE_ID,
+                    bundle.modelId(),
+                    false,
+                    note
+            );
+        }
+    }
+
+    public MitsumeModelBundle bundle() {
+        return bundle;
+    }
+
+    public MdictOverlay overlay() {
+        return overlay;
+    }
+
+    public boolean hasCharLm() {
+        return charLm != null;
+    }
+
+    public boolean hasReverseCharLm() {
+        return charLm != null && charLm.hasReverse();
+    }
+
+    private ConversionResult deadlineResult(long startNanos) {
+        return new ConversionResult(
+                List.of(),
+                elapsedMs(startNanos),
+                ENGINE_ID,
+                bundle.modelId(),
+                true,
+                "mitsume inference deadline exceeded"
+        );
+    }
+
+    private static boolean isDeadlineExceeded(long deadlineNanos) {
+        return deadlineNanos != 0L && System.nanoTime() > deadlineNanos;
+    }
+
+    private static long elapsedMs(long startNanos) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+    }
+
+    @Override
+    public void close() {
+        if (closed.compareAndSet(false, true)) {
+            synchronized (inferLock) {
+                overlay.close();
+                bundle.close();
+            }
+        }
+    }
+}

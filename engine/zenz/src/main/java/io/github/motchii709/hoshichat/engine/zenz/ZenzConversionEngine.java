@@ -6,6 +6,7 @@ import io.github.motchii709.hoshichat.engine.api.ConversionRequest;
 import io.github.motchii709.hoshichat.engine.api.ConversionResult;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -123,10 +124,14 @@ public final class ZenzConversionEngine implements ConversionEngine {
     }
 
     @Override
-    public void close() throws IOException {
+    public void close() {
         if (closed.compareAndSet(false, true)) {
             synchronized (inferLock) {
-                bundle.close();
+                try {
+                    bundle.close();
+                } catch (IOException e) {
+                    throw new UncheckedIOException("Failed to close zenz model bundle: " + modelId, e);
+                }
             }
         }
     }

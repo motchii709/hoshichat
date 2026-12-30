@@ -4,6 +4,7 @@ import com.mojang.brigadier.Command;
 import com.mojang.brigadier.context.CommandContext;
 import io.github.motchii709.hoshichat.config.CommonConfigs;
 import io.github.motchii709.hoshichat.engine.HoshiChatEngineService;
+import io.github.motchii709.hoshichat.util.Converter;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.server.MinecraftServer;
 
@@ -64,6 +65,21 @@ public class EngineCommand {
         } else {
             ctx.getSource().sendSuccess(() -> HoshiChatCommand.getErrorComponent(result.message()), false);
         }
+        return Command.SINGLE_SUCCESS;
+    }
+
+    public static int bench(CommandContext<CommandSourceStack> ctx) {
+        String romaji = ctx.getArgument("romaji", String.class);
+        String hiragana = Converter.romajiToHiragana(romaji);
+        CommandSourceStack source = ctx.getSource();
+        MinecraftServer server = source.getServer();
+        source.sendSuccess(() -> HoshiChatCommand.getComponent(
+                "§7ベンチマーク実行中: §f" + romaji + " §7→ §f" + hiragana), false);
+        HoshiChatEngineService.get().benchAsync(
+                romaji,
+                hiragana,
+                msg -> server.execute(() -> source.sendSuccess(() -> HoshiChatCommand.getComponent(msg), false))
+        );
         return Command.SINGLE_SUCCESS;
     }
 }

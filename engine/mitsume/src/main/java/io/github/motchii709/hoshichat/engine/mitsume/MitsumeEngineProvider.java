@@ -13,8 +13,8 @@ import java.util.Objects;
 
 /**
  * {@link EngineProvider} for the {@code mitsume} engine family.
- * In P0, {@link #load} opens and validates the full {@link MitsumeModelBundle} and returns a
- * {@link MitsumeP0ConversionEngine}.
+ * Opens and validates the {@link MitsumeModelBundle} and initializes the full Pure Java
+ * {@link MitsumeConversionEngine} (LatticeBuilder -> Pruner -> DagPruner -> 3-Tier CharLM Decoder).
  */
 public final class MitsumeEngineProvider implements EngineProvider {
     public static final String FAMILY_ID = "mitsume";
@@ -34,6 +34,15 @@ public final class MitsumeEngineProvider implements EngineProvider {
         Objects.requireNonNull(spec, "spec");
         Objects.requireNonNull(modelRootDir, "modelRootDir");
         MitsumeModelBundle bundle = MitsumeModelBundle.open(spec, modelRootDir);
-        return new MitsumeP0ConversionEngine(bundle);
+        try {
+            return MitsumeConversionEngine.open(bundle);
+        } catch (IOException | RuntimeException e) {
+            try {
+                bundle.close();
+            } catch (Exception closeError) {
+                e.addSuppressed(closeError);
+            }
+            throw e;
+        }
     }
 }

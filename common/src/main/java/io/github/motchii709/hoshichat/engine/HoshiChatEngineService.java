@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -170,6 +171,37 @@ public final class HoshiChatEngineService {
             lastStatusNote.set("error: " + e.getMessage());
             return hiragana;
         }
+    }
+
+    public void benchAsync(String romaji, String hiragana, Consumer<String> feedback) {
+        EngineManager activeManager = ensureStarted();
+        EngineSettings settings = currentSettings();
+        CompletableFuture.runAsync(() -> {
+            try {
+                ConversionRequest request = new ConversionRequest(
+                        hiragana,
+                        "",
+                        Map.of(),
+                        Map.of(),
+                        settings.timeoutMs(),
+                        3
+                );
+                ConversionResult result = activeManager.convert(request);
+                String text = result.topText().orElse(hiragana);
+                String fallbackLabel = result.fallbackUsed() ? "§eON§7" : "§aOFF§7";
+                String noteSuffix = result.note().isBlank() ? "" : " (" + result.note() + ")";
+                String msg = "ベンチマーク結果:\n"
+                        + "§7  入力: §f" + romaji + " §7→ §f" + hiragana + "\n"
+                        + "§7  出力: §f" + text + "\n"
+                        + "§7  エンジン: §f" + result.engineId() + " (" + result.modelId() + ")"
+                        + " §7/ §f" + result.latencyMs() + "ms"
+                        + " §7/ fallback=" + fallbackLabel + noteSuffix;
+                feedback.accept(msg);
+            } catch (RuntimeException e) {
+                Constants.LOGGER.error("HoshiChat bench error", e);
+                feedback.accept("§cベンチマーク失敗: " + e.getMessage());
+            }
+        });
     }
 
     public EngineActionResult downloadAsync(String modelId, Consumer<String> feedback) {
@@ -400,9 +432,9 @@ public final class HoshiChatEngineService {
             ConversionEngine loaded = providerOpt.get().load(spec, settings.modelRootDir(), options);
             manager.hotSwap(loaded);
             String msg = "エンジンを §f" + requested + " (" + spec.modelId() + ")§r に切り替えました。"
-                    + " §7(P0バンドル検証済・推論はP1実装までフォールバック動作)";
-            lastStatusNote.set(requested + "/" + spec.modelId() + " P0 bundle loaded");
-            Constants.LOGGER.info("Loaded {} model bundle {}", requested, spec.modelId());
+                    + " §7(Pure Java ニューラル推論有効)";
+            lastStatusNote.set(requested + "/" + spec.modelId() + " active");
+            Constants.LOGGER.info("Loaded {} neural engine {}", requested, spec.modelId());
             return new EngineActionResult(true, msg);
         } catch (IOException | RuntimeException e) {
             String note = "failed to load " + spec.modelId() + ": " + e.getMessage();
