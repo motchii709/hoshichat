@@ -7,6 +7,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -18,9 +19,12 @@ import java.util.function.Function;
  */
 public final class RomajiEnglishSegmenter {
     private static final double MIN_WHOLE_TOKEN_ORACLE_SCORE = 0.15;
-    private static final double SPAN_COUNT_PENALTY = 0.2;
+    private static final double SPAN_COUNT_PENALTY = 2.5;
     private static final int MIN_INLINE_ENGLISH_LEN = 3;
     private static final int MIN_INLINE_DICT_LEN = 5;
+    private static final Set<String> ALLOWED_MINECRAFT_ACRONYMS = Set.of(
+            "fps", "tps", "mod", "mods", "api", "gui", "pvp", "pve", "npc", "exp", "xp"
+    );
 
     private RomajiEnglishSegmenter() {
     }
@@ -225,6 +229,7 @@ public final class RomajiEnglishSegmenter {
                         j,
                         word,
                         lower,
+                        canonical,
                         isWholeToken,
                         inUserOrServer,
                         exactDict != null,
@@ -234,9 +239,11 @@ public final class RomajiEnglishSegmenter {
                     continue;
                 }
 
-                double spanGain = spanLen - SPAN_COUNT_PENALTY
-                        + (inUserOrServer ? 0.25 : 0.0)
-                        + (Math.max(0.0, oracleScore) * 0.05);
+                double spanGain = spanLen
+                        + 0.4 * Math.max(0, spanLen - 3)
+                        - SPAN_COUNT_PENALTY
+                        + (inUserOrServer ? 0.5 : 0.0)
+                        + (Math.max(0.0, oracleScore) * 0.1);
                 double candidateScore = spanGain + dpScore[j];
                 if (candidateScore > dpScore[i] + 1e-9) {
                     dpScore[i] = candidateScore;
@@ -268,6 +275,7 @@ public final class RomajiEnglishSegmenter {
             int j,
             String word,
             String lower,
+            String canonical,
             boolean isWholeToken,
             boolean inUserOrServer,
             boolean isExactDictMatch,
@@ -278,6 +286,13 @@ public final class RomajiEnglishSegmenter {
             return inUserOrServer
                     || hasAnyUnconvertibleAscii(lower, romajiToHiragana)
                     || (lower.length() >= MIN_INLINE_ENGLISH_LEN && oracleScore > MIN_WHOLE_TOKEN_ORACLE_SCORE);
+        }
+
+        // Reject short open-vocab ALL-CAPS acronyms (e.g. NEC, RAF) inline when user typed lowercase
+        if (!inUserOrServer && !hasUppercase(word)
+                && isAllUppercaseAscii(canonical) && canonical.length() <= 4
+                && !ALLOWED_MINECRAFT_ACRONYMS.contains(lower)) {
+            return false;
         }
 
         int spanLen = j - i;
@@ -453,6 +468,19 @@ public final class RomajiEnglishSegmenter {
             }
         }
         return false;
+    }
+
+    private static boolean isAllUppercaseAscii(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 'A' || c > 'Z') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void appendSegment(List<Segment> out, boolean isEnglish, String text) {

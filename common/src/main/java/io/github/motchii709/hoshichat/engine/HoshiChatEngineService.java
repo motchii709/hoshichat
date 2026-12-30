@@ -190,7 +190,7 @@ public final class HoshiChatEngineService {
         EngineManager activeManager = manager;
         ConversionEngine active = activeManager != null ? activeManager.activeEngine() : null;
         EnglishWordOracle engineOracle = active != null ? active.englishWordOracle().orElse(null) : null;
-        return EnglishWordOracle.composite(engineOracle, EnglishWordOracle.defaultMinecraftOracle());
+        return EnglishWordOracle.composite(EnglishWordOracle.defaultMinecraftOracle(), engineOracle);
     }
 
     public String convertRomajiSegmented(

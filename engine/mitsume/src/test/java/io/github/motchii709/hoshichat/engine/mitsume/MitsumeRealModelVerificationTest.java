@@ -139,10 +139,10 @@ class MitsumeRealModelVerificationTest {
             System.out.printf("[mitsume-real][%s] Average warm latency: %.1f ms%n",
                     spec.modelId(), (double) warmSum / CASES.size());
 
-            // English-mixed romaji segmentation verification.
+            // English-mixed romaji segmentation verification (defaultMinecraftOracle takes priority for canonical casing).
             EnglishWordOracle oracle = EnglishWordOracle.composite(
-                    engine.englishWordOracle().orElse(null),
-                    EnglishWordOracle.defaultMinecraftOracle()
+                    EnglishWordOracle.defaultMinecraftOracle(),
+                    engine.englishWordOracle().orElse(null)
             );
             verifyMixedRomaji(engine, oracle, "minecrafthatanosii", List.of("Minecraft", "楽しい"));
             verifyMixedRomaji(engine, oracle, "forgedemodwoireru", List.of("Forge", "Mod"));

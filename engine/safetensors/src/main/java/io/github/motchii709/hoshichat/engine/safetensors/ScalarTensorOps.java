@@ -23,11 +23,14 @@ public final class ScalarTensorOps implements TensorOps {
 
     private static final int PARALLEL_MIN_ROWS = 256;
     private static final int PARALLEL_MIN_ROWS_PER_WORKER = 64;
-    private static final long Q8_PARALLEL_MIN_WORK = 65_536L;
+    private static final long Q8_PARALLEL_MIN_WORK = 1_000_000L;
+    private static final long Q8_MATVEC_PARALLEL_MIN_WORK_SMALL_CPU = 2_000_000L;
     private static final int Q8_PARALLEL_MIN_ROWS_PER_WORKER = 32;
-    private static final int Q8_GEMM_BM = 16;
+    private static final int AVAILABLE_CPUS = Runtime.getRuntime().availableProcessors();
     private static final int MAX_PARALLEL_THREADS =
-            Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 8));
+            Math.max(1, Math.min(AVAILABLE_CPUS, 8));
+    private static final ThreadLocal<float[]> Q8_L1_BUFFER =
+            ThreadLocal.withInitial(() -> new float[4 * 256]);
 
     private static final int GEMM_BM = 32;
     private static final int GEMM_BN = 32;
@@ -344,13 +347,7 @@ public final class ScalarTensorOps implements TensorOps {
             Arrays.fill(out, 0, rows, 0.0f);
             return;
         }
-        byte[] qX = new byte[cols];
-        float xScale = Q8Matrix.quantizeVector(x, 0, cols, qX, 0);
-        if (xScale == 0.0f) {
-            Arrays.fill(out, 0, rows, 0.0f);
-            return;
-        }
-        matvecQ8Range(weights.data(), weights.scales(), cols, qX, xScale, out, 0, rows);
+        matvecQ8Range(weights.data(), weights.scales(), cols, x, out, 0, rows);
     }
 
     @Override
@@ -373,21 +370,17 @@ public final class ScalarTensorOps implements TensorOps {
             Arrays.fill(out, 0, rows, 0.0f);
             return;
         }
-        byte[] qX = new byte[cols];
-        float xScale = Q8Matrix.quantizeVector(x, 0, cols, qX, 0);
-        if (xScale == 0.0f) {
-            Arrays.fill(out, 0, rows, 0.0f);
-            return;
-        }
 
         byte[] wData = weights.data();
         float[] wScales = weights.scales();
         long work = (long) rows * (long) cols;
-        int workers = work < Q8_PARALLEL_MIN_WORK
+        boolean allowParallel = (AVAILABLE_CPUS >= 4 && work >= Q8_PARALLEL_MIN_WORK)
+                || work >= Q8_MATVEC_PARALLEL_MIN_WORK_SMALL_CPU;
+        int workers = !allowParallel
                 ? 1
                 : resolveQ8Workers(threads, rows, Q8_PARALLEL_MIN_ROWS_PER_WORKER);
         if (workers <= 1) {
-            matvecQ8Range(wData, wScales, cols, qX, xScale, out, 0, rows);
+            matvecQ8Range(wData, wScales, cols, x, out, 0, rows);
             return;
         }
 
@@ -398,11 +391,11 @@ public final class ScalarTensorOps implements TensorOps {
         for (int s = 1; s < stripeCount; s++) {
             int start = s * stripeChunk;
             int end = Math.min(start + stripeChunk, rows);
-            tasks.add(pool.submit(() -> matvecQ8Range(wData, wScales, cols, qX, xScale, out, start, end)));
+            tasks.add(pool.submit(() -> matvecQ8Range(wData, wScales, cols, x, out, start, end)));
         }
 
         int firstEnd = Math.min(stripeChunk, rows);
-        runWithJoin(tasks, () -> matvecQ8Range(wData, wScales, cols, qX, xScale, out, 0, firstEnd));
+        runWithJoin(tasks, () -> matvecQ8Range(wData, wScales, cols, x, out, 0, firstEnd));
     }
 
     @Override
@@ -418,13 +411,7 @@ public final class ScalarTensorOps implements TensorOps {
             Arrays.fill(out, 0, m * n, 0.0f);
             return;
         }
-        byte[] qA = new byte[m * k];
-        float[] aScales = new float[m];
-        for (int i = 0; i < m; i++) {
-            int off = i * k;
-            aScales[i] = Q8Matrix.quantizeVector(a, off, k, qA, off);
-        }
-        gemmQ8Tile(qA, aScales, k, bTransposed.data(), bTransposed.scales(), n, out, 0, m, 0, n);
+        gemmQ8Tile(a, k, bTransposed.data(), bTransposed.scales(), n, out, 0, m, 0, n);
     }
 
     @Override
@@ -441,19 +428,12 @@ public final class ScalarTensorOps implements TensorOps {
             return;
         }
 
-        byte[] qA = new byte[m * k];
-        float[] aScales = new float[m];
-        for (int i = 0; i < m; i++) {
-            int off = i * k;
-            aScales[i] = Q8Matrix.quantizeVector(a, off, k, qA, off);
-        }
-
         byte[] wData = bTransposed.data();
         float[] wScales = bTransposed.scales();
         long work = (long) m * (long) n * (long) k;
         int requested = (threads <= 0) ? MAX_PARALLEL_THREADS : Math.min(threads, MAX_PARALLEL_THREADS);
         if (work < Q8_PARALLEL_MIN_WORK || requested <= 1) {
-            gemmQ8Tile(qA, aScales, k, wData, wScales, n, out, 0, m, 0, n);
+            gemmQ8Tile(a, k, wData, wScales, n, out, 0, m, 0, n);
             return;
         }
 
@@ -467,7 +447,7 @@ public final class ScalarTensorOps implements TensorOps {
         int mChunk = (m + mStripes - 1) / mStripes;
         int totalTasks = mStripes * nStripes;
         if (totalTasks <= 1) {
-            gemmQ8Tile(qA, aScales, k, wData, wScales, n, out, 0, m, 0, n);
+            gemmQ8Tile(a, k, wData, wScales, n, out, 0, m, 0, n);
             return;
         }
 
@@ -491,11 +471,11 @@ public final class ScalarTensorOps implements TensorOps {
                     continue;
                 }
                 tasks.add(pool.submit(() -> gemmQ8Tile(
-                        qA, aScales, k, wData, wScales, n, out, mStart, mEnd, nStart, nEnd)));
+                        a, k, wData, wScales, n, out, mStart, mEnd, nStart, nEnd)));
             }
         }
         runWithJoin(tasks, () -> gemmQ8Tile(
-                qA, aScales, k, wData, wScales, n, out, 0, firstMEnd, 0, firstNEnd));
+                a, k, wData, wScales, n, out, 0, firstMEnd, 0, firstNEnd));
     }
 
     @Override
@@ -677,135 +657,103 @@ public final class ScalarTensorOps implements TensorOps {
 
     private static void matvecQ8Range(
             byte[] wData, float[] wScales, int cols,
-            byte[] qX, float xScale, float[] out, int startRow, int endRow
+            float[] x, float[] out, int startRow, int endRow
     ) {
+        // Pure float accumulation with 2-row unrolling lets HotSpot C2 auto-vectorize into AVX2 FMA
+        // while avoiding input quantization overhead and keeping register pressure low.
         int r = startRow;
-        for (; r + 3 < endRow; r += 4) {
+        for (; r + 1 < endRow; r += 2) {
             int o0 = r * cols;
             int o1 = o0 + cols;
-            int o2 = o1 + cols;
-            int o3 = o2 + cols;
-            int a0 = 0;
-            int a1 = 0;
-            int a2 = 0;
-            int a3 = 0;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
             for (int c = 0; c < cols; c++) {
-                int xv = qX[c];
-                a0 += wData[o0 + c] * xv;
-                a1 += wData[o1 + c] * xv;
-                a2 += wData[o2 + c] * xv;
-                a3 += wData[o3 + c] * xv;
+                float xv = x[c];
+                s0 += wData[o0 + c] * xv;
+                s1 += wData[o1 + c] * xv;
             }
-            out[r] = a0 * (wScales[r] * xScale);
-            out[r + 1] = a1 * (wScales[r + 1] * xScale);
-            out[r + 2] = a2 * (wScales[r + 2] * xScale);
-            out[r + 3] = a3 * (wScales[r + 3] * xScale);
+            out[r] = s0 * wScales[r];
+            out[r + 1] = s1 * wScales[r + 1];
         }
-        for (; r < endRow; r++) {
+        if (r < endRow) {
             int rowOff = r * cols;
-            int a0 = 0;
-            int a1 = 0;
-            int c = 0;
-            for (; c + 1 < cols; c += 2) {
-                a0 += wData[rowOff + c] * qX[c];
-                a1 += wData[rowOff + c + 1] * qX[c + 1];
+            float s0 = 0.0f;
+            for (int c = 0; c < cols; c++) {
+                s0 += wData[rowOff + c] * x[c];
             }
-            if (c < cols) {
-                a0 += wData[rowOff + c] * qX[c];
-            }
-            out[r] = (a0 + a1) * (wScales[r] * xScale);
+            out[r] = s0 * wScales[r];
         }
     }
 
+    private static float[] acquireQ8L1Buffer(int minFloats) {
+        float[] buf = Q8_L1_BUFFER.get();
+        if (buf.length < minFloats) {
+            buf = new float[minFloats];
+            Q8_L1_BUFFER.set(buf);
+        }
+        return buf;
+    }
+
     private static void gemmQ8Tile(
-            byte[] qA, float[] aScales, int k,
+            float[] a, int k,
             byte[] wData, float[] wScales, int n,
             float[] out, int mStart, int mEnd, int nStart, int nEnd
     ) {
-        // Outer token blocks keep qA warm in L1 while 4x2 micro-kernels reuse wData rows across 2 tokens.
-        for (int mb = mStart; mb < mEnd; mb += Q8_GEMM_BM) {
-            int mbEnd = Math.min(mb + Q8_GEMM_BM, mEnd);
-            int r = nStart;
-            for (; r + 3 < nEnd; r += 4) {
-                int w0 = r * k;
-                int w1 = w0 + k;
-                int w2 = w1 + k;
-                int w3 = w2 + k;
-                float ws0 = wScales[r];
-                float ws1 = wScales[r + 1];
-                float ws2 = wScales[r + 2];
-                float ws3 = wScales[r + 3];
-
-                int i = mb;
-                for (; i + 1 < mbEnd; i += 2) {
-                    int aOff0 = i * k;
-                    int aOff1 = aOff0 + k;
-                    int acc00 = 0, acc01 = 0, acc02 = 0, acc03 = 0;
-                    int acc10 = 0, acc11 = 0, acc12 = 0, acc13 = 0;
-                    for (int c = 0; c < k; c++) {
-                        int x0 = qA[aOff0 + c];
-                        int x1 = qA[aOff1 + c];
-                        int v0 = wData[w0 + c];
-                        int v1 = wData[w1 + c];
-                        int v2 = wData[w2 + c];
-                        int v3 = wData[w3 + c];
-                        acc00 += v0 * x0;
-                        acc01 += v1 * x0;
-                        acc02 += v2 * x0;
-                        acc03 += v3 * x0;
-                        acc10 += v0 * x1;
-                        acc11 += v1 * x1;
-                        acc12 += v2 * x1;
-                        acc13 += v3 * x1;
-                    }
-                    float s0 = aScales[i];
-                    float s1 = aScales[i + 1];
-                    int out0 = i * n + r;
-                    int out1 = out0 + n;
-                    out[out0] = acc00 * (ws0 * s0);
-                    out[out0 + 1] = acc01 * (ws1 * s0);
-                    out[out0 + 2] = acc02 * (ws2 * s0);
-                    out[out0 + 3] = acc03 * (ws3 * s0);
-                    out[out1] = acc10 * (ws0 * s1);
-                    out[out1 + 1] = acc11 * (ws1 * s1);
-                    out[out1 + 2] = acc12 * (ws2 * s1);
-                    out[out1 + 3] = acc13 * (ws3 * s1);
-                }
-                for (; i < mbEnd; i++) {
-                    int aOff0 = i * k;
-                    int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
-                    for (int c = 0; c < k; c++) {
-                        int x0 = qA[aOff0 + c];
-                        acc0 += wData[w0 + c] * x0;
-                        acc1 += wData[w1 + c] * x0;
-                        acc2 += wData[w2 + c] * x0;
-                        acc3 += wData[w3 + c] * x0;
-                    }
-                    float s0 = aScales[i];
-                    int out0 = i * n + r;
-                    out[out0] = acc0 * (ws0 * s0);
-                    out[out0 + 1] = acc1 * (ws1 * s0);
-                    out[out0 + 2] = acc2 * (ws2 * s0);
-                    out[out0 + 3] = acc3 * (ws3 * s0);
-                }
+        // Dequantize each 4-row weight block ONCE into an L1-resident float buffer [4 * k],
+        // then run pure float FMA across all m tokens so HotSpot C2 emits 8-wide AVX2 FMA.
+        float[] wF = acquireQ8L1Buffer(4 * k);
+        int k2 = k * 2;
+        int k3 = k * 3;
+        int r = nStart;
+        for (; r + 3 < nEnd; r += 4) {
+            int w0 = r * k;
+            int w1 = w0 + k;
+            int w2 = w1 + k;
+            int w3 = w2 + k;
+            float ws0 = wScales[r];
+            float ws1 = wScales[r + 1];
+            float ws2 = wScales[r + 2];
+            float ws3 = wScales[r + 3];
+            for (int c = 0; c < k; c++) {
+                wF[c] = wData[w0 + c] * ws0;
+                wF[k + c] = wData[w1 + c] * ws1;
+                wF[k2 + c] = wData[w2 + c] * ws2;
+                wF[k3 + c] = wData[w3 + c] * ws3;
             }
-            for (; r < nEnd; r++) {
-                int w0 = r * k;
-                float ws0 = wScales[r];
-                for (int i = mb; i < mbEnd; i++) {
-                    int aOff0 = i * k;
-                    int acc0 = 0;
-                    int acc1 = 0;
-                    int c = 0;
-                    for (; c + 1 < k; c += 2) {
-                        acc0 += wData[w0 + c] * qA[aOff0 + c];
-                        acc1 += wData[w0 + c + 1] * qA[aOff0 + c + 1];
-                    }
-                    if (c < k) {
-                        acc0 += wData[w0 + c] * qA[aOff0 + c];
-                    }
-                    out[i * n + r] = (acc0 + acc1) * (ws0 * aScales[i]);
+
+            for (int i = mStart; i < mEnd; i++) {
+                int aOff = i * k;
+                float s0 = 0.0f;
+                float s1 = 0.0f;
+                float s2 = 0.0f;
+                float s3 = 0.0f;
+                for (int c = 0; c < k; c++) {
+                    float av = a[aOff + c];
+                    s0 += wF[c] * av;
+                    s1 += wF[k + c] * av;
+                    s2 += wF[k2 + c] * av;
+                    s3 += wF[k3 + c] * av;
                 }
+                int outOff = i * n + r;
+                out[outOff] = s0;
+                out[outOff + 1] = s1;
+                out[outOff + 2] = s2;
+                out[outOff + 3] = s3;
+            }
+        }
+        for (; r < nEnd; r++) {
+            int w0 = r * k;
+            float ws0 = wScales[r];
+            for (int c = 0; c < k; c++) {
+                wF[c] = wData[w0 + c] * ws0;
+            }
+            for (int i = mStart; i < mEnd; i++) {
+                int aOff = i * k;
+                float s0 = 0.0f;
+                for (int c = 0; c < k; c++) {
+                    s0 += wF[c] * a[aOff + c];
+                }
+                out[i * n + r] = s0;
             }
         }
     }
