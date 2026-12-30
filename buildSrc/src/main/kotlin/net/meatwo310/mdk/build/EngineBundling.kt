@@ -91,6 +91,5 @@ fun Project.bundleEngineModulesIntoJar(engineSourceSets: List<SourceSet>) {
                 exclude(ENGINE_SERVICE_PATH)
             }
         }
-        manifest.attributes(mapOf("Multi-Release" to "true"))
     }
 }
