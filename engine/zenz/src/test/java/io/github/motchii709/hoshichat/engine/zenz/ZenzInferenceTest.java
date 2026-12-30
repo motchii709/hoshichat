@@ -108,18 +108,32 @@ class ZenzInferenceTest {
 
         try (ZenzModelBundle bundle = ZenzModelBundle.open(modelDir)) {
             ZenzWeights weights = ZenzWeights.load(bundle);
-            // Zero out all attention projections so only layer 1 Engram can propagate pre-marker tokens to t=6.
-            for (int i = 0; i < NUM_LAYERS; i++) {
-                ZenzWeights.LayerWeights lw = weights.layer(i);
-                Arrays.fill(lw.qProj, 0.0f);
-                Arrays.fill(lw.kProj, 0.0f);
-                Arrays.fill(lw.vProj, 0.0f);
-                Arrays.fill(lw.oProj, 0.0f);
-            }
-            ZenzForward forward = new ZenzForward(weights, bundle.engramHash());
+            // Make tokens 42 and 95 share the exact same embedding so only layer 1 Engram can distinguish them.
+            float[] embed = weights.embedTokens();
+            System.arraycopy(embed, 42 * HIDDEN_SIZE, embed, 95 * HIDDEN_SIZE, HIDDEN_SIZE);
 
             int[] seqA = {40, 41, 42, ID_EE, ID_B8, ID_81, 80};
             int[] seqB = {40, 41, 95, ID_EE, ID_B8, ID_81, 80};
+            int[] slotsA = new int[3];
+            int[] slotsB = new int[3];
+            bundle.engramHash().computeSlotAt(seqA, 6, slotsA);
+            bundle.engramHash().computeSlotAt(seqB, 6, slotsB);
+            assertFalse(Arrays.equals(slotsA, slotsB), "Expected Engram slots at t=6 to skip U+EE01");
+
+            // With Engram value zeroed, identical embeddings must produce identical logits.
+            float[] savedEngramValue = weights.engramValue().clone();
+            Arrays.fill(weights.engramValue(), 0.0f);
+            ZenzForward forward = new ZenzForward(weights, bundle.engramHash());
+            float[] baseA = forward.forwardFullNoCache(seqA);
+            float[] baseB = forward.forwardFullNoCache(seqB);
+            float baseDiff = 0.0f;
+            for (int v = 0; v < VOCAB_SIZE; v++) {
+                baseDiff = Math.max(baseDiff, Math.abs(baseA[v] - baseB[v]));
+            }
+            assertEquals(0.0f, baseDiff, 0.0f, "With Engram zeroed, identical embeddings must give identical logits");
+
+            // With Engram restored, token ID change before U+EE01 must propagate through layer 1 to final logits.
+            System.arraycopy(savedEngramValue, 0, weights.engramValue(), 0, savedEngramValue.length);
             float[] logitsA = forward.forwardFullNoCache(seqA);
             float[] logitsB = forward.forwardFullNoCache(seqB);
 
@@ -127,7 +141,7 @@ class ZenzInferenceTest {
             for (int v = 0; v < VOCAB_SIZE; v++) {
                 maxDiff = Math.max(maxDiff, Math.abs(logitsA[v] - logitsB[v]));
             }
-            assertTrue(maxDiff > 1e-4f, "Expected reading change before U+EE01 to affect post-marker logits");
+            assertTrue(maxDiff > 1e-4f, "Expected reading change before U+EE01 to affect post-marker logits, got " + maxDiff);
         }
     }
 
@@ -168,8 +182,11 @@ class ZenzInferenceTest {
             }
             ZenzWeights.DenseMlpWeights active = moeLayer.moeMlp.experts[chosenExpert];
             // gate = 1.0, up = 1.0 -> inner = silu(1.0) * 1.0; down sums into dim 0 only.
-            active.gateProj[0] = 1.0f / HIDDEN_SIZE;
-            active.upProj[0] = 1.0f / HIDDEN_SIZE;
+            float invH = 1.0f / HIDDEN_SIZE;
+            for (int d = 0; d < HIDDEN_SIZE; d++) {
+                active.gateProj[d] = invH;
+                active.upProj[d] = invH;
+            }
             active.downProj[0] = 1.0f;
 
             // Embed dim 0 differentiated so logit[1] - logit[0] directly measures finalNormed[0].
