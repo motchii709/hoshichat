@@ -239,10 +239,13 @@ public final class RomajiEnglishSegmenter {
                     continue;
                 }
 
+                boolean inDefaultOracle = !inUserOrServer
+                        && EnglishWordOracle.defaultMinecraftOracle().lookupCanonical(lower).isPresent();
                 double spanGain = spanLen
                         + 0.4 * Math.max(0, spanLen - 3)
                         - SPAN_COUNT_PENALTY
                         + (inUserOrServer ? 0.5 : 0.0)
+                        + (inDefaultOracle ? 1.5 : 0.0)
                         + (Math.max(0.0, oracleScore) * 0.1);
                 double candidateScore = spanGain + dpScore[j];
                 if (candidateScore > dpScore[i] + 1e-9) {
@@ -288,9 +291,9 @@ public final class RomajiEnglishSegmenter {
                     || (lower.length() >= MIN_INLINE_ENGLISH_LEN && oracleScore > MIN_WHOLE_TOKEN_ORACLE_SCORE);
         }
 
-        // Reject short open-vocab ALL-CAPS acronyms (e.g. NEC, RAF) inline when user typed lowercase
+        // Reject open-vocab ALL-CAPS tokens (e.g. NEC, RAF, FORGED) inline when user typed lowercase
         if (!inUserOrServer && !hasUppercase(word)
-                && isAllUppercaseAscii(canonical) && canonical.length() <= 4
+                && isAllUppercaseAscii(canonical) && canonical.length() >= 2
                 && !ALLOWED_MINECRAFT_ACRONYMS.contains(lower)) {
             return false;
         }

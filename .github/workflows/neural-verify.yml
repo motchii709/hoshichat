@@ -156,7 +156,7 @@ jobs:
           fi
 
           HOSHICHAT_REAL_MODEL_TESTS=true HOSHICHAT_MODEL_DIR="${MODEL_DIR}" \
-            ./gradlew -PengineTestJavaVersion=17 "${tasks[@]}" --rerun-tasks --info 2>&1 | tee "$log_file"
+            ./gradlew --max-workers=1 -PengineTestJavaVersion=17 "${tasks[@]}" --rerun-tasks --info 2>&1 | tee "$log_file"
 
       - name: Publish job summary
         if: always()

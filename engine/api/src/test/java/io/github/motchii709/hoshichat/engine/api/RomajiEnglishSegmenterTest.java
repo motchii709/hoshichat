@@ -228,6 +228,42 @@ class RomajiEnglishSegmenterTest {
         );
     }
 
+    @Test
+    void rejectsLongAllCapsAndPrefersCuratedForgeOverForged() {
+        Map<String, String> noisyDict = Map.of(
+                "forge", "Forge",
+                "forged", "FORGED",
+                "mod", "Mod"
+        );
+        EnglishWordOracle noisyOracle = new EnglishWordOracle() {
+            @Override
+            public Optional<String> lookupCanonical(String lowerWord) {
+                return Optional.ofNullable(noisyDict.get(lowerWord));
+            }
+
+            @Override
+            public double englishVsJapaneseScore(String lowerWord) {
+                return noisyDict.containsKey(lowerWord) ? 1.0 : 0.0;
+            }
+        };
+        List<Segment> segs = RomajiEnglishSegmenter.segment(
+                "forgedemodwoireru",
+                Map.of(),
+                Map.of(),
+                noisyOracle,
+                RomajiEnglishSegmenterTest::romajiToHiragana
+        );
+        assertEquals(
+                List.of(
+                        new Segment(true, "Forge"),
+                        new Segment(false, "de"),
+                        new Segment(true, "Mod"),
+                        new Segment(false, "woireru")
+                ),
+                segs
+        );
+    }
+
     private static List<Segment> segment(String input) {
         return RomajiEnglishSegmenter.segment(
                 input,

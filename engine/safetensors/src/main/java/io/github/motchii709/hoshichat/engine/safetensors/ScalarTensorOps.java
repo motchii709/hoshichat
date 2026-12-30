@@ -31,6 +31,8 @@ public final class ScalarTensorOps implements TensorOps {
             Math.max(1, Math.min(AVAILABLE_CPUS, 8));
     private static final ThreadLocal<float[]> Q8_L1_BUFFER =
             ThreadLocal.withInitial(() -> new float[4 * 256]);
+    private static final ThreadLocal<byte[]> Q8_VEC_BUFFER =
+            ThreadLocal.withInitial(() -> new byte[1024]);
 
     private static final int GEMM_BM = 32;
     private static final int GEMM_BN = 32;
@@ -347,7 +349,13 @@ public final class ScalarTensorOps implements TensorOps {
             Arrays.fill(out, 0, rows, 0.0f);
             return;
         }
-        matvecQ8Range(weights.data(), weights.scales(), cols, x, out, 0, rows);
+        byte[] qX = acquireQ8VecBuffer(cols);
+        float xScale = Q8Matrix.quantizeVector(x, 0, cols, qX, 0);
+        if (xScale == 0.0f) {
+            Arrays.fill(out, 0, rows, 0.0f);
+            return;
+        }
+        matvecQ8Range(weights.data(), weights.scales(), cols, qX, xScale, out, 0, rows);
     }
 
     @Override
@@ -370,6 +378,12 @@ public final class ScalarTensorOps implements TensorOps {
             Arrays.fill(out, 0, rows, 0.0f);
             return;
         }
+        byte[] qX = acquireQ8VecBuffer(cols);
+        float xScale = Q8Matrix.quantizeVector(x, 0, cols, qX, 0);
+        if (xScale == 0.0f) {
+            Arrays.fill(out, 0, rows, 0.0f);
+            return;
+        }
 
         byte[] wData = weights.data();
         float[] wScales = weights.scales();
@@ -380,7 +394,7 @@ public final class ScalarTensorOps implements TensorOps {
                 ? 1
                 : resolveQ8Workers(threads, rows, Q8_PARALLEL_MIN_ROWS_PER_WORKER);
         if (workers <= 1) {
-            matvecQ8Range(wData, wScales, cols, x, out, 0, rows);
+            matvecQ8Range(wData, wScales, cols, qX, xScale, out, 0, rows);
             return;
         }
 
@@ -391,11 +405,11 @@ public final class ScalarTensorOps implements TensorOps {
         for (int s = 1; s < stripeCount; s++) {
             int start = s * stripeChunk;
             int end = Math.min(start + stripeChunk, rows);
-            tasks.add(pool.submit(() -> matvecQ8Range(wData, wScales, cols, x, out, start, end)));
+            tasks.add(pool.submit(() -> matvecQ8Range(wData, wScales, cols, qX, xScale, out, start, end)));
         }
 
         int firstEnd = Math.min(stripeChunk, rows);
-        runWithJoin(tasks, () -> matvecQ8Range(wData, wScales, cols, x, out, 0, firstEnd));
+        runWithJoin(tasks, () -> matvecQ8Range(wData, wScales, cols, qX, xScale, out, 0, firstEnd));
     }
 
     @Override
@@ -655,33 +669,55 @@ public final class ScalarTensorOps implements TensorOps {
         }
     }
 
+    private static byte[] acquireQ8VecBuffer(int minBytes) {
+        byte[] buf = Q8_VEC_BUFFER.get();
+        if (buf.length < minBytes) {
+            buf = new byte[minBytes];
+            Q8_VEC_BUFFER.set(buf);
+        }
+        return buf;
+    }
+
     private static void matvecQ8Range(
             byte[] wData, float[] wScales, int cols,
-            float[] x, float[] out, int startRow, int endRow
+            byte[] qX, float xScale, float[] out, int startRow, int endRow
     ) {
-        // Pure float accumulation with 2-row unrolling lets HotSpot C2 auto-vectorize into AVX2 FMA
-        // while avoiding input quantization overhead and keeping register pressure low.
+        // 4-row unrolled int Q8xQ8 dot product using zero-allocation thread-local qX scratch.
         int r = startRow;
-        for (; r + 1 < endRow; r += 2) {
+        for (; r + 3 < endRow; r += 4) {
             int o0 = r * cols;
             int o1 = o0 + cols;
-            float s0 = 0.0f;
-            float s1 = 0.0f;
+            int o2 = o1 + cols;
+            int o3 = o2 + cols;
+            int a0 = 0;
+            int a1 = 0;
+            int a2 = 0;
+            int a3 = 0;
             for (int c = 0; c < cols; c++) {
-                float xv = x[c];
-                s0 += wData[o0 + c] * xv;
-                s1 += wData[o1 + c] * xv;
+                int xv = qX[c];
+                a0 += wData[o0 + c] * xv;
+                a1 += wData[o1 + c] * xv;
+                a2 += wData[o2 + c] * xv;
+                a3 += wData[o3 + c] * xv;
             }
-            out[r] = s0 * wScales[r];
-            out[r + 1] = s1 * wScales[r + 1];
+            out[r] = a0 * (wScales[r] * xScale);
+            out[r + 1] = a1 * (wScales[r + 1] * xScale);
+            out[r + 2] = a2 * (wScales[r + 2] * xScale);
+            out[r + 3] = a3 * (wScales[r + 3] * xScale);
         }
-        if (r < endRow) {
+        for (; r < endRow; r++) {
             int rowOff = r * cols;
-            float s0 = 0.0f;
-            for (int c = 0; c < cols; c++) {
-                s0 += wData[rowOff + c] * x[c];
+            int a0 = 0;
+            int a1 = 0;
+            int c = 0;
+            for (; c + 1 < cols; c += 2) {
+                a0 += wData[rowOff + c] * qX[c];
+                a1 += wData[rowOff + c + 1] * qX[c + 1];
             }
-            out[r] = s0 * wScales[r];
+            if (c < cols) {
+                a0 += wData[rowOff + c] * qX[c];
+            }
+            out[r] = (a0 + a1) * (wScales[r] * xScale);
         }
     }
 
