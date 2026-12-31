@@ -9,7 +9,6 @@ import io.github.motchii709.hoshichat.engine.mitsume.MitsumeConversionEngine;
 import io.github.motchii709.hoshichat.engine.zenz.ZenzConversionEngine;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -22,7 +21,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 
-@EnabledIfEnvironmentVariable(named = "HOSHICHAT_REAL_MODEL_TESTS", matches = "true")
 class ProductionChatBenchmarkTest {
     private static final List<String> INPUTS = List.of(
             "minecrafthatanosii", "forgedemodwoireru", "sharesite", "makesaseta", "makesimasu",
