@@ -117,11 +117,15 @@ jobs:
       - name: Run NeoForge/Forge Game Tests
         if: ${{ matrix.run_game_test_server }}
         timeout-minutes: 10
+        env:
+          HOSHICHAT_BENCHMARK_CAPTURE_MODLIST: 'true'
         run: ./gradlew ":${{ matrix.subproject }}:runGameTestServer"
 
       - name: Run Server
         if: ${{ matrix.run_server }}
         timeout-minutes: 10
+        env:
+          HOSHICHAT_BENCHMARK_CAPTURE_MODLIST: 'true'
         run: |
           set -o pipefail
           mkdir -p "${{ matrix.project_dir }}/run"
