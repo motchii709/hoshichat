@@ -18,6 +18,7 @@ dependencies {
 
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.slf4j.api)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 

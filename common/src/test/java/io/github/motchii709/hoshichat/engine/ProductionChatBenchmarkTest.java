@@ -198,6 +198,11 @@ class ProductionChatBenchmarkTest {
                 i += 2;
                 continue;
             }
+            if (input.charAt(i) == 'n') {
+                out.append('ん');
+                i++;
+                continue;
+            }
             if (i + 1 < input.length() && input.charAt(i) == input.charAt(i + 1)
                     && input.charAt(i) >= 'b' && input.charAt(i) <= 'z' && input.charAt(i) != 'n') {
                 out.append('っ');
