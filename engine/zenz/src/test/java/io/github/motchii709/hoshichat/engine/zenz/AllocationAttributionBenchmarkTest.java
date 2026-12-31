@@ -6,6 +6,7 @@ import io.github.motchii709.hoshichat.engine.api.ConversionResult;
 import io.github.motchii709.hoshichat.engine.api.EnglishWordOracle;
 import io.github.motchii709.hoshichat.engine.api.E4RomajiEnglishSegmenter;
 import io.github.motchii709.hoshichat.engine.api.Legacy523RomajiEnglishSegmenter;
+import io.github.motchii709.hoshichat.engine.api.Pre4656RomajiEnglishSegmenter;
 import io.github.motchii709.hoshichat.engine.api.RomajiEnglishSegmenter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -55,6 +56,7 @@ class AllocationAttributionBenchmarkTest {
     private static final List<NamedSegmenter> SEGMENTERS = List.of(
             new NamedSegmenter("legacy-523767b", AllocationAttributionBenchmarkTest::segmentLegacy),
             new NamedSegmenter("lattice-e4b0ddc", AllocationAttributionBenchmarkTest::segmentE4),
+            new NamedSegmenter("pre-4656-2e7b387", AllocationAttributionBenchmarkTest::segmentPre4656),
             new NamedSegmenter("candidate-4656fef", AllocationAttributionBenchmarkTest::segmentCandidate)
     );
     private static final List<NamedConverter> CONVERTERS = List.of(
@@ -81,8 +83,9 @@ class AllocationAttributionBenchmarkTest {
                     }
                     measureInference(input, segmenter, engine, CONVERTERS.get(2));
                 }
-                for (NamedConverter converter : CONVERTERS) {
-                    measureCombined(input, SEGMENTERS.get(2), converter, engine);
+                for (NamedSegmenter segmenter : List.of(SEGMENTERS.get(2), SEGMENTERS.get(3))) {
+                    measureCombined(input, segmenter, CONVERTERS.get(0), engine);
+                    measureCombined(input, segmenter, CONVERTERS.get(2), engine);
                 }
             }
         }
@@ -202,6 +205,14 @@ class AllocationAttributionBenchmarkTest {
                 input, Map.of(), Map.of(), EnglishWordOracle.defaultMinecraftOracle(), converter);
         List<Segment> result = new ArrayList<>(nativeSegments.size());
         for (RomajiEnglishSegmenter.Segment segment : nativeSegments) result.add(new Segment(segment.isEnglish(), segment.text()));
+        return result;
+    }
+
+    private static List<Segment> segmentPre4656(String input, Function<String, String> converter) {
+        List<Pre4656RomajiEnglishSegmenter.Segment> nativeSegments = Pre4656RomajiEnglishSegmenter.segment(
+                input, Map.of(), Map.of(), EnglishWordOracle.defaultMinecraftOracle(), converter);
+        List<Segment> result = new ArrayList<>(nativeSegments.size());
+        for (Pre4656RomajiEnglishSegmenter.Segment segment : nativeSegments) result.add(new Segment(segment.isEnglish(), segment.text()));
         return result;
     }
 
