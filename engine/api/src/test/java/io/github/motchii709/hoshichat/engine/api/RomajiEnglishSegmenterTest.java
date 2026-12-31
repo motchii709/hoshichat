@@ -440,6 +440,26 @@ class RomajiEnglishSegmenterTest {
         assertFalse(JapaneseWordOracle.empty().containsReading("もどる"));
     }
 
+    @Test
+    void convertsEachJapaneseLatticeCandidateOnce() {
+        int[] kaConversions = {0};
+        List<Segment> segments = RomajiEnglishSegmenter.segment(
+                "kana",
+                Map.of(),
+                Map.of(),
+                ORACLE,
+                input -> {
+                    if (input.equals("ka")) {
+                        kaConversions[0]++;
+                    }
+                    return romajiToHiragana(input);
+                }
+        );
+
+        assertEquals(List.of(new Segment(false, "kana")), segments);
+        assertEquals(1, kaConversions[0]);
+    }
+
     private static List<Segment> segment(String input) {
         return RomajiEnglishSegmenter.segment(
                 input,

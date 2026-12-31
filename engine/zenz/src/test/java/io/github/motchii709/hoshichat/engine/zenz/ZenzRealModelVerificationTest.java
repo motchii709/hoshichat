@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 @EnabledIfEnvironmentVariable(named = "HOSHICHAT_REAL_MODEL_TESTS", matches = "true")
 class ZenzRealModelVerificationTest {
+    private static final Map<String, String> ROMAJI_TABLE = Map.copyOf(buildRomajiTable());
+
     private record TestCase(String reading, String leftContext, List<String> requiredAll, List<String> requiredAny) {
     }
 
@@ -184,7 +186,6 @@ class ZenzRealModelVerificationTest {
     }
 
     private static String simpleRomajiToHiragana(String romaji) {
-        Map<String, String> table = buildRomajiTable();
         StringBuilder out = new StringBuilder(romaji.length());
         int i = 0;
         int n = romaji.length();
@@ -203,7 +204,7 @@ class ZenzRealModelVerificationTest {
             }
             boolean matched = false;
             for (int len = Math.min(3, n - i); len >= 1; len--) {
-                String hira = table.get(romaji.substring(i, i + len));
+                String hira = ROMAJI_TABLE.get(romaji.substring(i, i + len));
                 if (hira != null) {
                     out.append(hira);
                     i += len;

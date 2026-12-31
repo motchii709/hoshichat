@@ -343,10 +343,10 @@ public final class RomajiEnglishSegmenter {
                         break;
                     }
                     String subLower = token.substring(i, j).toLowerCase(Locale.ROOT);
-                    if (hasOddRomaji(subLower, romajiToHiragana)) {
+                    String hira = romajiToHiragana.apply(subLower);
+                    if (hasOddRomaji(subLower, hira, romajiToHiragana)) {
                         continue;
                     }
-                    String hira = romajiToHiragana.apply(subLower);
                     if (hira.isEmpty()) {
                         continue;
                     }
@@ -711,7 +711,14 @@ public final class RomajiEnglishSegmenter {
      * OR unattached {@code l}/{@code x}-generated small kana.
      */
     static boolean hasOddRomaji(String lower, Function<String, String> romajiToHiragana) {
-        String converted = romajiToHiragana.apply(lower);
+        return hasOddRomaji(lower, romajiToHiragana.apply(lower), romajiToHiragana);
+    }
+
+    private static boolean hasOddRomaji(
+            String lower,
+            String converted,
+            Function<String, String> romajiToHiragana
+    ) {
         for (int i = 0; i < converted.length(); i++) {
             if (isAsciiLetter(converted.charAt(i))) {
                 return true;
