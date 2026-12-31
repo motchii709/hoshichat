@@ -41,6 +41,12 @@ public class ModMain {
     }
 
     private static void onServerStarting(final ServerStartingEvent event) {
+        if ("true".equalsIgnoreCase(System.getenv("HOSHICHAT_BENCHMARK_CAPTURE_MODLIST")) && ModList.get() != null) {
+            for (var info : ModList.get().getMods()) {
+                Constants.LOGGER.info(
+                        "[chat-bench-modlist][neoforge-26.1.2] {}|{}", info.getModId(), info.getDisplayName());
+            }
+        }
         if (CommonConfigs.autoRegisterLoadedMods.get() && ModList.get() != null) {
             List<String> modNames = new ArrayList<>();
             for (var info : ModList.get().getMods()) {
