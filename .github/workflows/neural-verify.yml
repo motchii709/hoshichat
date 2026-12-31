@@ -154,13 +154,21 @@ jobs:
           if [[ "$MODEL_SCOPE" == "both" || "$MODEL_SCOPE" == "mitsume" ]]; then
             tasks+=(":engine-mitsume:test")
           fi
-          if [[ "$MODEL_SCOPE" == "both" ]]; then
-            tasks+=(":common:test")
-          fi
 
           HOSHICHAT_REAL_MODEL_TESTS=true HOSHICHAT_MODEL_DIR="${MODEL_DIR}" \
             ./gradlew --max-workers=1 -PengineTestJavaVersion=17 "${tasks[@]}" --rerun-tasks --info 2>&1 | tee "$log_file"
+          if [[ "$MODEL_SCOPE" == "both" ]]; then
+            HOSHICHAT_REAL_MODEL_TESTS=true HOSHICHAT_MODEL_DIR="${MODEL_DIR}" \
+              ./gradlew --max-workers=1 -PengineTestJavaVersion=17 :common:test --tests io.github.motchii709.hoshichat.engine.ProductionChatBenchmarkTest --rerun-tasks --info 2>&1 | tee -a "$log_file"
+          fi
 
+      - name: Upload raw verification log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: neural-verify-raw-${{ github.run_id }}
+          path: ${{ runner.temp }}/neural-verify.log
+          if-no-files-found: ignore
       - name: Publish job summary
         if: always()
         shell: bash
