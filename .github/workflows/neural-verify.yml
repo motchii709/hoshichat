@@ -154,6 +154,9 @@ jobs:
           if [[ "$MODEL_SCOPE" == "both" || "$MODEL_SCOPE" == "mitsume" ]]; then
             tasks+=(":engine-mitsume:test")
           fi
+          if [[ "$MODEL_SCOPE" == "both" ]]; then
+            tasks+=(":common:test")
+          fi
 
           HOSHICHAT_REAL_MODEL_TESTS=true HOSHICHAT_MODEL_DIR="${MODEL_DIR}" \
             ./gradlew --max-workers=1 -PengineTestJavaVersion=17 "${tasks[@]}" --rerun-tasks --info 2>&1 | tee "$log_file"

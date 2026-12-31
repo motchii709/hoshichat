@@ -1,0 +1,21 @@
+# Captured from the actual Forge and NeoForge ModList on Actions run 52873338670.
+# Format: loader|mod id|display name
+forge|configured|Configured
+forge|minecraft|Minecraft
+forge|craterlib|CraterLib
+forge|forge|Forge
+forge|sdlink|Simple Discord Link
+forge|modernui|Modern UI
+forge|hoshichat|HoshiChat
+neo|minecraft|Minecraft
+neo|neoforge|NeoForge
+neo|hoshichat|HoshiChat
+# Representative uncommon mod names, synthetic and not installed in the captured runtime.
+uncommon|mekanism|Mekanism
+uncommon|botania|Botania
+uncommon|gregtech|GregTech
+uncommon|appliedenergistics2|Applied Energistics 2
+uncommon|ars_nouveau|Ars Nouveau
+uncommon|pneumaticcraft|PneumaticCraft: Repressurized
+uncommon|the_bumblezone|The Bumblezone
+uncommon|immersiveengineering|Immersive Engineering
