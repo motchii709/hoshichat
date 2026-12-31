@@ -7,6 +7,7 @@ import io.github.motchii709.hoshichat.engine.api.ModelSpec;
 import io.github.motchii709.hoshichat.engine.api.RomajiEnglishSegmenter;
 import io.github.motchii709.hoshichat.engine.mitsume.MitsumeConversionEngine;
 import io.github.motchii709.hoshichat.engine.zenz.ZenzConversionEngine;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
@@ -32,19 +33,21 @@ class ProductionChatBenchmarkTest {
             "immersiveengineeringwotsukau", "arigatougozaimasu", "ashitanotenki", "konnichiwa",
             "nihongowobenkyoushimasu"
     );
-    private static final Map<String, String> ROMAJI = buildRomajiTable();
-    private static final Function<String, String> ROMAJI_TO_HIRAGANA = ProductionChatBenchmarkTest::romajiToHiragana;
+    private static final Function<String, String> ROMAJI_TO_HIRAGANA = ProductionRomajiConverter::romajiToHiragana;
     private static final Map<String, String> USER_DICTIONARY = Map.of("yoroshiku", "よろしく");
     private static final Map<String, String> SERVER_DICTIONARY = Map.of("minecraft", "Minecraft");
 
     @Test
     void benchmarkProductionChatPathWithRuntimeModListsAndRealModels() throws Exception {
+        assertEquals("にほんご", ROMAJI_TO_HIRAGANA.apply("nihongo"));
+        assertEquals("はたのしい", ROMAJI_TO_HIRAGANA.apply("hatanosii"));
+
         String modelDir = System.getenv("HOSHICHAT_MODEL_DIR");
         Path modelRoot = Path.of(modelDir == null || modelDir.isBlank() ? "models" : modelDir);
         ThreadMXBean bean = threadBean();
         HoshiChatEngineService service = HoshiChatEngineService.get();
         Map<String, List<String>> modNames = loadModContexts();
-        System.out.printf("[chat-bench][meta] models=%s contexts=%s inputs=%d repeats=5 oracle=runtime-modlist+Mitsume-english.dat+japanese-lexicon fallbackGoogle=true modelRoot=%s%n",
+        System.out.printf("[chat-bench][meta] models=%s contexts=%s inputs=%d repeats=5 romajiConverter=production-1.20.1+26.1.2-identical-map oracle=runtime-modlist+Mitsume-english.dat+japanese-lexicon fallbackGoogle=true modelRoot=%s%n",
                 List.of(ModelRegistry.MITSUME_NANO.modelId(), ModelRegistry.MITSUME_XSMALL.modelId(), ModelRegistry.ZENZ_V35_XSMALL.modelId()),
                 modNames.keySet(), INPUTS.size(), modelRoot.toAbsolutePath());
 
@@ -190,61 +193,4 @@ class ProductionChatBenchmarkTest {
 
     private static double mib(long bytes) { return bytes / (1024.0 * 1024.0); }
 
-    private static String romajiToHiragana(String input) {
-        StringBuilder out = new StringBuilder(input.length());
-        for (int i = 0; i < input.length();) {
-            if (input.charAt(i) == 'n' && i + 1 < input.length() && input.charAt(i + 1) == 'n') {
-                out.append('ん');
-                i += 2;
-                continue;
-            }
-            if (input.charAt(i) == 'n') {
-                out.append('ん');
-                i++;
-                continue;
-            }
-            if (i + 1 < input.length() && input.charAt(i) == input.charAt(i + 1)
-                    && input.charAt(i) >= 'b' && input.charAt(i) <= 'z' && input.charAt(i) != 'n') {
-                out.append('っ');
-                i++;
-                continue;
-            }
-            String matched = null;
-            for (int length = Math.min(3, input.length() - i); length > 0; length--) {
-                String token = input.substring(i, i + length);
-                if (ROMAJI.containsKey(token)) { matched = token; break; }
-            }
-            if (matched == null) {
-                out.append(input.charAt(i++));
-            } else {
-                out.append(ROMAJI.get(matched));
-                i += matched.length();
-            }
-        }
-        return out.toString();
-    }
-
-    private static Map<String, String> buildRomajiTable() {
-        Map<String, String> map = new LinkedHashMap<>();
-        String[] rows = {
-                "a あ i い u う e え o お", "ka か ki き ku く ke け ko こ",
-                "sa さ shi し su す se せ so そ", "ta た chi ち tsu つ te て to と",
-                "na な ni に nu ぬ ne ね no の", "ha は hi ひ fu ふ he へ ho ほ",
-                "ma ま mi み mu む me め mo も", "ya や yu ゆ yo よ",
-                "ra ら ri り ru る re れ ro ろ", "wa わ wo を",
-                "ga が gi ぎ gu ぐ ge げ go ご", "za ざ ji じ zu ず ze ぜ zo ぞ",
-                "da だ de で do ど", "ba ば bi び bu ぶ be べ bo ぼ",
-                "pa ぱ pi ぴ pu ぷ pe ぺ po ぽ", "kya きゃ kyu きゅ kyo きょ",
-                "sha しゃ shu しゅ sho しょ", "cha ちゃ chu ちゅ cho ちょ",
-                "nya にゃ nyu にゅ nyo にょ", "hya ひゃ hyu ひゅ hyo ひょ",
-                "mya みゃ myu みゅ myo みょ", "rya りゃ ryu りゅ ryo りょ",
-                "gya ぎゃ gyu ぎゅ gyo ぎょ", "ja じゃ ju じゅ jo じょ",
-                "bya びゃ byu びゅ byo びょ", "pya ぴゃ pyu ぴゅ pyo ぴょ"
-        };
-        for (String row : rows) {
-            String[] pairs = row.split(" ");
-            for (int i = 0; i < pairs.length; i += 2) map.put(pairs[i], pairs[i + 1]);
-        }
-        return Map.copyOf(map);
-    }
 }

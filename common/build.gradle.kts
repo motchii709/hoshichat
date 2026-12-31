@@ -23,6 +23,10 @@ dependencies {
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
+sourceSets.test {
+    resources.srcDir("../1.20.1/common/src/main/resources")
+}
+
 tasks.test {
     useJUnitPlatform()
     testLogging {
