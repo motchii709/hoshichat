@@ -94,20 +94,20 @@ class AllocationAttributionBenchmarkTest {
             calls[0]++;
             return converter.converter().convert(text);
         };
-        for (int i = 0; i < 2; i++) segmenter.segment(input, counted);
+        for (int i = 0; i < 2; i++) segmenter.segmenter().segment(input, counted);
         calls[0] = 0;
         ThreadMXBean mx = threadBean();
         long thread = Thread.currentThread().getId();
         long before = mx.getThreadAllocatedBytes(thread);
         List<Segment> result = List.of();
-        for (int i = 0; i < 5; i++) result = segmenter.segment(input, counted);
+        for (int i = 0; i < 5; i++) result = segmenter.segmenter().segment(input, counted);
         long bytes = mx.getThreadAllocatedBytes(thread) - before;
         System.out.printf("[alloc-attribution][segment] input=%s segmenter=%s converter=%s avgAllocKiB=%.2f converterCalls=%d segments=%d%n",
                 input, segmenter.name(), converter.name(), bytes / 5.0 / 1024.0, calls[0] / 5, result.size());
     }
 
     private static void measureInference(String input, NamedSegmenter segmenter, ZenzConversionEngine engine, NamedConverter converter) {
-        List<Segment> segments = segmenter.segment(input, converter.converter()::convert);
+        List<Segment> segments = segmenter.segmenter().segment(input, converter.converter()::convert);
         for (int i = 0; i < 2; i++) infer(segments, converter.converter(), engine);
         ThreadMXBean mx = threadBean();
         long thread = Thread.currentThread().getId();
@@ -135,7 +135,7 @@ class AllocationAttributionBenchmarkTest {
 
     private static Result runCombined(String input, NamedSegmenter segmenter, NamedConverter converter, ZenzConversionEngine engine) {
         int[] probeCalls = {0};
-        List<Segment> segments = segmenter.segment(input, text -> {
+        List<Segment> segments = segmenter.segmenter().segment(input, text -> {
             probeCalls[0]++;
             return converter.converter().convert(text);
         });
